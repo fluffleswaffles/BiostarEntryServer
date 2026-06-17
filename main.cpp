@@ -49,65 +49,72 @@ class UserCtrl : public HttpController<UserCtrl> {
         }
 
         void getCurrentUsers(const HttpRequestPtr &req, function<void(const HttpResponsePtr &)> &&callback){
-            auto dbClient = drogon::app().getDbClient();
-            dbClient->execSqlAsync("WITH _t AS (SELECT id_user, count(DISTINCT finger_id) AS num_fingers FROM dic.users_bio GROUP BY id_user) SELECT _t.* FROM _t INNER JOIN dic.v_users u ON u.id = _t.id_user AND u.active",
-                [callback, this](drogon::orm::Result r) mutable {
-                    Value root(Json::objectValue);
-                    Value databaseArray(Json::arrayValue);
-                    Value deviceArray(Json::arrayValue);
+            try{
+                pqxx::connection c(databaseConnection);
+                if(!c.is_open()){
+                    Value errorJson;errorJson["error"]="db connection failed";
+                    auto resp=HttpResponse::newHttpJsonResponse(errorJson);
+                    callback(resp);
+                    return;
+                }
+                pqxx::work txn(c);
+                string query = R"(WITH _t AS (SELECT id_user, count(DISTINCT finger_id) AS num_fingers FROM billing.dic.users_bio GROUP BY id_user) SELECT _t.* FROM _t INNER JOIN billing.dic.v_users u ON u.id = _t.id_user AND u.active)";
+                pqxx::result r=txn.exec(query);
+                txn.commit();
 
-                    for(const auto& row:r){
-                        Value rowObj(objectValue);
-                        rowObj["id_user"]=row["id_user"].as<long>();
-                        rowObj["num_fingers"]=row["num_fingers"].as<int>();
-                        databaseArray.append(rowObj);
-                    }
+                Value root(Json::objectValue);
+                Value databaseArray(Json::arrayValue);
+                Value deviceArray(Json::arrayValue);
 
-                    bioStarSemaphore.acquire();
+                for(const auto& row:r){
+                    Value rowObj(objectValue);
+                    rowObj["id_user"]=row["id_user"].as<long>();
+                    rowObj["num_fingers"]=row["num_fingers"].as<int>();
+                    databaseArray.append(rowObj);
+                }
+            
+                bioStarSemaphore.acquire();
 
-                    char* uidListObj=nullptr;
-                    uint32_t numUid=0;
-                    int getUserResult=BS2_GetUserList(context,deviceId,&uidListObj,&numUid,nullptr);
-                    if(getUserResult==BS_SDK_SUCCESS&&numUid>0){
-                        vector<BS2UserBlob> userBlobs(numUid);
-                        getUserResult=BS2_GetUserInfos(context,deviceId,uidListObj,numUid,userBlobs.data());
-                        if(getUserResult==BS_SDK_SUCCESS){
-                            for(uint32_t i=0;i<numUid;i++){
-                                Value devObj(objectValue);
-                                string rawUid(userBlobs[i].user.userID);
-                                long parsedId=0;
-                                try{parsedId=stol(rawUid);}
-                                catch(...){parsedId=-1;}
+                char* uidListObj=nullptr;
+                uint32_t numUid=0;
+                int getUserResult=BS2_GetUserList(context,deviceId,&uidListObj,&numUid,nullptr);
+                if(getUserResult==BS_SDK_SUCCESS&&numUid>0){
+                    vector<BS2UserBlob> userBlobs(numUid);
+                    for(auto& blob : userBlobs) {memset(&blob, 0, sizeof(BS2UserBlob));}
+                    getUserResult=BS2_GetUserInfos(context, deviceId, uidListObj, numUid, userBlobs.data());
+                    if(getUserResult==BS_SDK_SUCCESS){
+                        for(uint32_t i=0;i<numUid;i++){
+                            Value devObj(objectValue);
+                            string rawUid(userBlobs[i].user.userID);
+                            long parsedId=0;
+                            try{parsedId=stol(rawUid);}
+                            catch(...){parsedId=-1;}
 
-                                devObj["id_user"]=parsedId;
-                                devObj["num_fingers"]=static_cast<int>(userBlobs[i].user.numFingers);
-                                deviceArray.append(devObj);
+                            devObj["id_user"]=parsedId;
+                            devObj["num_fingers"]=static_cast<int>(userBlobs[i].user.numFingers);
+                            deviceArray.append(devObj);
 
-                                if(userBlobs[i].cardObjs!=nullptr){BS2_ReleaseObject(userBlobs[i].cardObjs);}
-                                if(userBlobs[i].fingerObjs!=nullptr){BS2_ReleaseObject(userBlobs[i].fingerObjs);}
-                                if(userBlobs[i].faceObjs!=nullptr){BS2_ReleaseObject(userBlobs[i].faceObjs);}
-                            }
                         }
                     }
-                    if(uidListObj!=nullptr){BS2_ReleaseObject(uidListObj);}
-
-                    bioStarSemaphore.release();
-
-                    root["database"]=databaseArray;
-                    root["device"]=deviceArray;
-
-                    auto resp = HttpResponse::newHttpJsonResponse(root);
-                    callback(resp);
-                },
-
-                [callback, this](const orm::DrogonDbException &e) mutable {
-                    Value errorJson;
-                    errorJson["error"] = e.base().what();
-                    auto resp = HttpResponse::newHttpJsonResponse(errorJson);
-                    resp->setStatusCode(k500InternalServerError);
-                    callback(resp);
                 }
-            );
+                if(uidListObj!=nullptr){BS2_ReleaseObject(uidListObj);}
+
+                bioStarSemaphore.release();
+
+                root["database"]=databaseArray;
+                root["device"]=deviceArray;
+
+                auto resp = HttpResponse::newHttpJsonResponse(root);
+                callback(resp);
+            }
+
+            catch (const std::exception& e) {
+                Value errorJson;
+                errorJson["error"] = e.what();
+                auto resp = HttpResponse::newHttpJsonResponse(errorJson);
+                resp->setStatusCode(k500InternalServerError);
+                callback(resp);
+            }
         }
 };
 
@@ -173,7 +180,7 @@ int main(int argc, char* argv[]){
                                 deviceId=deviceList[0];
                                 printf("connecting to the device id: %u\n",deviceId);
                                 int deviceConnection=BS2_ConnectDevice(context, deviceId);
-                                if(deviceConnection==BS_SDK_SUCCESS){printf("the device was successfully connected!");}
+                                if(deviceConnection==BS_SDK_SUCCESS){printf("the device was successfully connected!\n");}
                                 else{printf("couldn't connect to the device ID: %u\n please ensure that your IP matches the one in the device settings\n",deviceId);}
                             }
                             
