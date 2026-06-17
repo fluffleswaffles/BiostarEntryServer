@@ -7,16 +7,22 @@
 #include <drogon/utils/Utilities.h>
 #include <json/json.h>
 #include <chrono>
+#include <semaphore>
+#include <pqxx/pqxx>
 
 using namespace std;
 using namespace std::chrono_literals;
 using namespace drogon;
 using namespace Json;
 
+binary_semaphore bioStarSemaphore(1);
+
 class UserCtrl : public HttpController<UserCtrl> {
     public:
         METHOD_LIST_BEGIN
             ADD_METHOD_TO(UserCtrl::pingEndpoint, "/ping", Get); 
+            ADD_METHOD_TO(UserCtrl::syncHandlerSingle, "/enroll/sync", Post);
+            ADD_METHOD_TO(UserCtrl::syncHandlerAll, "/enroll/sync-all", Post);
         METHOD_LIST_END
 
         void pingEndpoint(const HttpRequestPtr &req, function<void(const HttpResponsePtr &)> &&callback){
@@ -24,12 +30,23 @@ class UserCtrl : public HttpController<UserCtrl> {
             auto resp=HttpResponse::newHttpJsonResponse(json);
             callback(resp);
         }
+
+        void syncHandlerSingle(const HttpRequestPtr &req, function<void(const HttpResponsePtr &)> &&callback){
+            bioStarSemaphore.acquire();
+            //do stuff
+            bioStarSemaphore.release();
+        }
+
+        void syncHandlerAll(const HttpRequestPtr &req, function<void(const HttpResponsePtr &)> &&callback){
+
+        }
 };
 
 Task<> fetchBioStarData(){
     auto loop = app().getLoop();
     while(true){
         try{
+            bioStarSemaphore.acquire();
             std::time_t raw_time = std::time(nullptr);
             char buffer[80];
             strftime(buffer, sizeof(buffer), "%Y-%m-%d %H:%M:%S", std::localtime(&raw_time));
@@ -39,13 +56,14 @@ Task<> fetchBioStarData(){
         catch(const std::exception& e){
             printf("[ERROR] ran into an exception!!!\n%s",e.what());
         }
+        bioStarSemaphore.release();
         co_await sleepCoro(loop, 60s);
     }
     co_return;
 }
 
 int main(int argc, char* argv[]){
-    if(argc != 5){printf("usage: %s <device_address> <device_port> <device_id> <server_port>\n", argv[0]);return 0;}
+    if(argc != 6){printf("usage: %s <device_address> <device_port> <device_id> <server_port> <database_conn_string>\n", argv[0]);return 0;}
 
     printf("starting bioentry control center\nsdk version: %s\n",BS2_Version());
 
@@ -53,6 +71,7 @@ int main(int argc, char* argv[]){
     uint16_t devicePort=atoi(argv[2]);
     uint32_t deviceId=atoi(argv[3]);
     uint16_t serverPort=atoi(argv[4]);
+    const char* databaseConnection=argv[5];
 
     void* context = NULL;
     context = BS2_AllocateContext();
@@ -66,6 +85,10 @@ int main(int argc, char* argv[]){
             int result = BS2_ConnectDeviceViaIP(context, deviceAddress, devicePort, &deviceId);
             if(result == BS_SDK_SUCCESS){printf("the device ID while connected to the network is: %d\n", deviceId);}
             else{printf("failed to connect to device. (error code: 0x%x)\n", result);}
+
+            pqxx::connection c(databaseConnection);
+            if(c.is_open()){printf("database connection established successfully, connection: %s\n",databaseConnection);}
+            else{printf("failed to open database at: %s\n",databaseConnection);}
 
             app().getLoop()->queueInLoop(async_func([]() -> Task<> {
                 co_await fetchBioStarData();
