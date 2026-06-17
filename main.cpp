@@ -38,7 +38,9 @@ class UserCtrl : public HttpController<UserCtrl> {
         }
 
         void syncHandlerAll(const HttpRequestPtr &req, function<void(const HttpResponsePtr &)> &&callback){
-
+            bioStarSemaphore.acquire();
+            //do stuff
+            bioStarSemaphore.release();
         }
 };
 
@@ -83,12 +85,43 @@ int main(int argc, char* argv[]){
             printf("sdk initialized with result: %d\n", result);
             printf("trying to connect to device with address: %s, port: %d and id: %u\n", deviceAddress, devicePort, deviceId);
             int result = BS2_ConnectDeviceViaIP(context, deviceAddress, devicePort, &deviceId);
-            if(result == BS_SDK_SUCCESS){printf("the device ID while connected to the network is: %d\n", deviceId);}
-            else{printf("failed to connect to device. (error code: 0x%x)\n", result);}
+            if(result == BS_SDK_SUCCESS){printf("success! the device ID while connected to the network is: %d\n", deviceId);}
+            else{
+                while(true){
+                    printf("failed to connect to device. (error code: 0x%x)\ncontinue searching for device automatically? y/n\n", result);
+                    char response;
+                    if(scanf(" %c",&response)!=1){printf("input error\n");continue;}
+                    if(tolower(static_cast<unsigned char>(response))=='y'){
+                        printf("starting automatic search\n");
+
+                        uint32_t* deviceList=NULL;
+                        uint32_t numDevice=0;
+
+                        int autoSearch = BS2_SearchDevices(context);
+                        if(autoSearch == BS_SDK_SUCCESS){
+                            int foundDevice=BS2_GetDevices(context, &deviceList, &numDevice);
+                            if(foundDevice==BS_SDK_SUCCESS && numDevice>0){
+                                printf("devices found: %u\n",numDevice);
+                                for(uint32_t i=0;i<numDevice;i++){printf("device %u: ID=%u\n",i+1,deviceList[i]);}
+                                deviceId=deviceList[0];
+                                printf("connecting to the device id: %u\n",deviceId);
+                                int deviceConnection=BS2_ConnectDevice(context, deviceId);
+                                if(deviceConnection==BS_SDK_SUCCESS){printf("the device was successfully connected!");}
+                                else{printf("couldn't connect to the device ID: %u\n please ensure that your IP matches the one in the device settings\n",deviceId);}
+                            }
+                            
+                        }
+                        else{printf("couldn't find device. ensure you're connected to the network. error: 0x%x\n",autoSearch);}
+                        break;
+                    }
+                    else{printf("SKIPPING DEVICE SEARCH!\nNOTE: stuff WILL break.\n");break;}
+                }
+                
+            }
 
             pqxx::connection c(databaseConnection);
             if(c.is_open()){printf("database connection established successfully, connection: %s\n",databaseConnection);}
-            else{printf("failed to open database at: %s\n",databaseConnection);}
+            else{printf("failed to open database at: %s\n",databaseConnection); return 0;}
 
             app().getLoop()->queueInLoop(async_func([]() -> Task<> {
                 co_await fetchBioStarData();
