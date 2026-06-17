@@ -1,5 +1,5 @@
 CXX = g++
-CXXFLAGS = -g -std=c++17 -fdiagnostics-color=always
+CXXFLAGS = -g -std=c++20 -fdiagnostics-color=always
 INCLUDES = -I./include -I./include/BSCommon -I/usr/local/include
 LDFLAGS = -L./lib -L/usr/local/lib64
 RPATH = -Wl,-rpath='$$ORIGIN/../bin' -Wl,-rpath=/usr/local/lib64

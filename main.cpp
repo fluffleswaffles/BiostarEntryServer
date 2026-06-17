@@ -3,18 +3,45 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <drogon/drogon.h>
+#include <drogon/utils/coroutine.h>
+#include <drogon/utils/Utilities.h>
 #include <json/json.h>
+#include <chrono>
 
 using namespace std;
+using namespace std::chrono_literals;
 using namespace drogon;
 using namespace Json;
 
-int webHandlers(uint16_t serverPort){
-    app().registerHandler("/ping",[](const HttpRequestPtr& req, function<void (const HttpResponsePtr &)> &&callback) {Value json;json["message"]="PONG";auto resp=HttpResponse::newHttpJsonResponse(json);callback(resp);},{drogon::Get});
+class UserCtrl : public HttpController<UserCtrl> {
+    public:
+        METHOD_LIST_BEGIN
+            ADD_METHOD_TO(UserCtrl::pingEndpoint, "/ping", Get); 
+        METHOD_LIST_END
 
-    drogon::app().addListener("0.0.0.0", serverPort).run();
+        void pingEndpoint(const HttpRequestPtr &req, function<void(const HttpResponsePtr &)> &&callback){
+            Value json;json["message"]="PONG";
+            auto resp=HttpResponse::newHttpJsonResponse(json);
+            callback(resp);
+        }
+};
 
-    return 0;
+Task<> fetchBioStarData(){
+    auto loop = app().getLoop();
+    while(true){
+        try{
+            std::time_t raw_time = std::time(nullptr);
+            char buffer[80];
+            strftime(buffer, sizeof(buffer), "%Y-%m-%d %H:%M:%S", std::localtime(&raw_time));
+            printf("fetching data! timestamp: %s\n",buffer);
+            //do stuff
+        }
+        catch(const std::exception& e){
+            printf("[ERROR] ran into an exception!!!\n%s",e.what());
+        }
+        co_await sleepCoro(loop, 60s);
+    }
+    co_return;
 }
 
 int main(int argc, char* argv[]){
@@ -40,8 +67,13 @@ int main(int argc, char* argv[]){
             if(result == BS_SDK_SUCCESS){printf("the device ID while connected to the network is: %d\n", deviceId);}
             else{printf("failed to connect to device. (error code: 0x%x)\n", result);}
 
-            printf("starting web server!!!\nlistening on port %d\n",serverPort);
-            webHandlers(serverPort);
+            app().getLoop()->queueInLoop(async_func([]() -> Task<> {
+                co_await fetchBioStarData();
+                printf("data fetch completed successfully!\n");
+            }));
+
+            printf("starting web server\nlistening on port %d\n",serverPort);
+            drogon::app().addListener("0.0.0.0", serverPort).run();
         }
         else{
             printf("sdk initialization failed: %d\n", result);
