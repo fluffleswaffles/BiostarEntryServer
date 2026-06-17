@@ -1,11 +1,21 @@
 #include <BS_API.h>
 #include <BS_Errno.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <drogon/drogon.h>
 
 using namespace std;
+using namespace drogon;
 
 int main(int argc, char* argv[]){
-    printf("starting bioentry control center\n");
+    if(argc != 4){printf("usage: %s <device_address> <device_port> <device_id>\n", argv[0]);return 0;}
+
+    printf("starting bioentry control center\nsdk version: %s\n",BS2_Version());
+
+    const char* deviceAddress=argv[1];
+    uint16_t devicePort=atoi(argv[2]);
+    uint32_t deviceId=atoi(argv[3]);
+
     void* context = NULL;
     context = BS2_AllocateContext();
     printf("context: %p\n", context);
@@ -14,6 +24,10 @@ int main(int argc, char* argv[]){
         int result = BS2_Initialize(context);
         if(result == BS_SDK_SUCCESS){
             printf("sdk initialized with result: %d\n", result);
+            printf("trying to connect to device with address: %s, port: %d and id: %u\n", deviceAddress, devicePort, deviceId);
+            int result = BS2_ConnectDeviceViaIP(context, deviceAddress, devicePort, &deviceId);
+            if(result == BS_SDK_SUCCESS){printf("the device ID while connected to the network is: %d\n", deviceId);}
+            else{printf("failed to connect to device. (error code: 0x%x)\n", result);}
         }
         else{
             printf("sdk initialization failed: %d\n", result);

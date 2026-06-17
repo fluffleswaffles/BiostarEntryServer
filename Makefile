@@ -1,19 +1,19 @@
-CXX = C:/msys64/ucrt64/bin/g++.exe
-CXXFLAGS = -g -fdiagnostics-color=always
-INCLUDES = -I./include -I./include/BSCommon
-LDFLAGS = -L./lib -lbiostar
-TARGET = bin/main.exe
+CXX = g++
+CXXFLAGS = -g -std=c++17 -fdiagnostics-color=always
+INCLUDES = -I./include -I./include/BSCommon -I/usr/local/include
+LDFLAGS = -L./lib -L/usr/local/lib64
+RPATH = -Wl,-rpath='$$ORIGIN/../bin' -Wl,-rpath=/usr/local/lib64
+LIBS = -lBS_SDK_V2 -ldrogon -ltrantor -ljsoncpp -lssl -lcrypto -lpthread -ldl
+
+TARGET = bin/BioEntryController
 SOURCES = $(wildcard *.cpp)
 
 all: $(TARGET)
 
 $(TARGET): $(SOURCES)
-	$(CXX) $(CXXFLAGS) $(INCLUDES) $^ -o $@ $(LDFLAGS)
+	$(CXX) $(CXXFLAGS) $(INCLUDES) $^ -o $@ $(LDFLAGS) $(RPATH) $(LIBS)
 
 clean:
 	rm -f $(TARGET)
 
-run: $(TARGET)
-	./$(TARGET)
-
-.PHONY: all clean run
+.PHONY: all clean
