@@ -9,6 +9,7 @@
 #include <chrono>
 #include <semaphore>
 #include <pqxx/pqxx>
+#include <cctype>
 
 using namespace std;
 using namespace std::chrono_literals;
@@ -28,6 +29,7 @@ class UserCtrl : public HttpController<UserCtrl> {
             ADD_METHOD_TO(UserCtrl::syncHandlerSingle, "/enroll/sync", Post);
             ADD_METHOD_TO(UserCtrl::syncHandlerAll, "/enroll/sync-all", Post);
             ADD_METHOD_TO(UserCtrl::getCurrentUsers, "/enroll/getUsers", Get);
+            ADD_METHOD_TO(UserCtrl::deleteUnusedUsers,"/enroll/deleteUnused",Post);
         METHOD_LIST_END
 
         void pingEndpoint(const HttpRequestPtr &req, function<void(const HttpResponsePtr &)> &&callback){
@@ -116,18 +118,64 @@ class UserCtrl : public HttpController<UserCtrl> {
                 callback(resp);
             }
         }
+
+        void deleteUnusedUsers(const HttpRequestPtr &req, function<void(const HttpResponsePtr &)> &&callback){
+
+        }
 };
 
 Task<> fetchBioStarData(){
     auto loop = app().getLoop();
     while(true){
         try{
-            bioStarSemaphore.acquire();
+            uint32_t maxId;
+            uint32_t defaultPageSize=1024;
+            BS2Event* outEventLogObjs;
+            uint32_t numLog;
+            
             std::time_t raw_time = std::time(nullptr);
             char buffer[80];
             strftime(buffer, sizeof(buffer), "%Y-%m-%d %H:%M:%S", std::localtime(&raw_time));
             printf("fetching data! timestamp: %s\n",buffer);
-            //do stuff
+
+            pqxx::connection c(databaseConnection);
+            if(!c.is_open()){printf("db connection failed\n");co_return;}
+            c.prepare("insert_attendance","INSERT INTO billing.busact.attendance (device_id, id, user_id, event_time, code) VALUES ($1, $2, $3, $4, $5)");
+
+            try{
+                pqxx::work txn(c);
+                string query = R"(SELECT coalesce(max(id), 0) as max_id FROM billing.busact.attendance)";
+                pqxx::result result = txn.exec(query);
+                txn.commit();
+                if(result.empty()){printf("possible db error detected!!\n");} 
+                else{maxId = result[0][0].as<uint32_t>(0);}
+            } 
+            catch (const std::exception& e){printf("database error: %s\n", e.what());}
+
+            bioStarSemaphore.acquire();
+            int getLog=BS2_GetLog(context, deviceId, maxId, defaultPageSize, &outEventLogObjs, &numLog);
+            if(getLog==BS_SDK_SUCCESS){
+                if(numLog>0&&outEventLogObjs!=nullptr){
+                    printf("starting db transaction to insert %u entries\n", numLog);
+                    pqxx::work txn(c); 
+                    uint32_t inserted = 0;
+                    for(uint32_t i=0;i<numLog;i++){
+                        BS2Event eventLog=outEventLogObjs[i];
+                        int64_t parsedUserId = 0;
+                        string userIdStr(eventLog.userID); 
+                        if (!userIdStr.empty()){try{parsedUserId=stoll(userIdStr);}catch(...){parsedUserId=0;}}
+                        time_t log_raw_time = static_cast<time_t>(eventLog.dateTime); 
+                        char log_time_str[80];
+                        strftime(log_time_str, sizeof(log_time_str), "%Y-%m-%d %H:%M:%S", std::localtime(&log_raw_time));
+
+                        txn.exec_prepared("insert_attendance",deviceId,eventLog.id,parsedUserId,log_time_str,eventLog.code);
+                        inserted++;
+                    }
+                    txn.commit(); 
+                    printf("inserted and committed %u entries successfully!\n", inserted);
+                    BS2_ReleaseObject(outEventLogObjs); 
+                }
+            }
         }
         catch(const std::exception& e){
             printf("[ERROR] ran into an exception!!!\n%s",e.what());
@@ -136,6 +184,12 @@ Task<> fetchBioStarData(){
         co_await sleepCoro(loop, 60s);
     }
     co_return;
+}
+
+bool isService() {
+    if(std::getenv("INVOCATION_ID")!=nullptr){return true;}
+    if(!isatty(STDIN_FILENO)){return true;} 
+    return false;
 }
 
 int main(int argc, char* argv[]){
@@ -165,7 +219,7 @@ int main(int argc, char* argv[]){
                     printf("failed to connect to device. (error code: 0x%x)\ncontinue searching for device automatically? y/n\n", result);
                     char response;
                     if(scanf(" %c",&response)!=1){printf("input error\n");continue;}
-                    if(tolower(static_cast<unsigned char>(response))=='y'){
+                    if(isService() || tolower(static_cast<unsigned char>(response))=='y'){
                         printf("starting automatic search\n");
 
                         uint32_t* deviceList=NULL;
