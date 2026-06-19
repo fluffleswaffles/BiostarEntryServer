@@ -186,6 +186,25 @@ Task<> fetchBioStarData(){
     co_return;
 }
 
+Task<> rebootBioStarDevice(){
+    auto loop = app().getLoop();
+    while(true){
+        auto now=chrono::system_clock::now();
+        auto targetTime=floor<chrono::days>(now)+3h+0min+0s;
+        if(targetTime<=now){targetTime+=chrono::days(1);}
+
+        co_await sleepCoro(loop,targetTime-now);
+        printf("executing daily reboot!\n");
+
+        bioStarSemaphore.acquire();
+        int deviceRebootScheduled=BS2_RebootDevice(context,deviceId);
+        if(deviceRebootScheduled==BS_SDK_SUCCESS){printf("device was rebooted successfully!\n");}
+        else{printf("there was an issue rebooting the device\n");}
+        bioStarSemaphore.release();
+    }
+    co_return;
+}
+
 bool isService() {
     if(std::getenv("INVOCATION_ID")!=nullptr){return true;}
     if(!isatty(STDIN_FILENO)){return true;} 
@@ -254,6 +273,7 @@ int main(int argc, char* argv[]){
             app().getLoop()->queueInLoop(async_func([]() -> Task<> {
                 co_await fetchBioStarData();
                 printf("data fetch completed successfully!\n");
+                co_await rebootBioStarDevice();
             }));
 
             printf("starting web server\nlistening on port %d\n",serverPort);
