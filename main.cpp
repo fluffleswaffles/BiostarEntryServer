@@ -22,19 +22,93 @@ void* context;
 
 binary_semaphore bioStarSemaphore(1);
 
+struct UserBioInfo {
+    long id_user;
+    int num_fingers;
+};
+
+bool userListComparable(std::vector<UserBioInfo>& databaseUsers,std::vector<UserBioInfo>& deviceUsers,std::string& errorMessage){
+    try{
+        pqxx::connection c(databaseConnection);
+        if(!c.is_open()){
+            errorMessage = "database is not open";
+            return false;
+        }
+        
+        pqxx::work txn(c);
+        string query = R"(WITH _t AS (SELECT id_user, count(DISTINCT finger_id) AS num_fingers FROM billing.dic.users_bio GROUP BY id_user) SELECT _t.* FROM _t INNER JOIN billing.dic.v_users u ON u.id = _t.id_user AND u.active)";
+        pqxx::result r=txn.exec(query);
+        txn.commit();
+        databaseUsers.clear();
+        deviceUsers.clear();
+
+        for(const auto& row:r){
+            UserBioInfo info;
+            info.id_user = row["id_user"].as<long>();
+            info.num_fingers = row["num_fingers"].as<int>();
+            databaseUsers.push_back(info);
+        }
+    
+        bioStarSemaphore.acquire();
+
+        try{
+            char* uidListObj=nullptr;
+            uint32_t numUid=0;
+            int getUserResult=BS2_GetUserList(context, deviceId, &uidListObj, &numUid, nullptr);
+            
+            if(getUserResult==BS_SDK_SUCCESS && numUid > 0){
+                vector<BS2UserBlob> userBlobs(numUid);
+                for(auto& blob:userBlobs){memset(&blob, 0, sizeof(BS2UserBlob));}
+                getUserResult=BS2_GetUserInfos(context, deviceId, uidListObj, numUid, userBlobs.data());
+                
+                if(getUserResult==BS_SDK_SUCCESS){
+                    for(uint32_t i=0; i<numUid; i++){
+                        UserBioInfo info;
+                        string rawUid(userBlobs[i].user.userID);
+                        try{info.id_user = stol(rawUid);}
+                        catch(...){info.id_user = -1;}
+                        info.num_fingers = static_cast<int>(userBlobs[i].user.numFingers);
+                        deviceUsers.push_back(info);
+                    }
+                } 
+                else{
+                    errorMessage="failed to get user info from device";
+                    if(uidListObj != nullptr){BS2_ReleaseObject(uidListObj);}
+                    bioStarSemaphore.release();
+                    return false;
+                }
+                if(uidListObj != nullptr){BS2_ReleaseObject(uidListObj);}
+            }
+        }
+        catch(...){bioStarSemaphore.release();throw;}
+        
+        
+        bioStarSemaphore.release();
+        return true;
+    }
+    catch (const std::exception& e){
+        errorMessage = e.what();
+        return false;
+    }
+}
+
 class UserCtrl : public HttpController<UserCtrl> {
     public:
         METHOD_LIST_BEGIN
             ADD_METHOD_TO(UserCtrl::pingEndpoint, "/ping", Get); 
             ADD_METHOD_TO(UserCtrl::syncHandlerSingle, "/enroll/sync", Post);
             ADD_METHOD_TO(UserCtrl::syncHandlerAll, "/enroll/sync-all", Post);
-            ADD_METHOD_TO(UserCtrl::getCurrentUsers, "/enroll/getUsers", Get);
-            ADD_METHOD_TO(UserCtrl::deleteUnusedUsers,"/enroll/deleteUnused",Post);
+            ADD_METHOD_TO(UserCtrl::deleteUnusedUsers,"/enroll/deleteUnused",Delete);
+            ADD_METHOD_TO(UserCtrl::deleteUser,"/enroll/deleteUser",Delete);
         METHOD_LIST_END
 
         void pingEndpoint(const HttpRequestPtr &req, function<void(const HttpResponsePtr &)> &&callback){
-            Value json;json["message"]="PONG";
+            Value json;
+            json["status"]="success";
+            json["message"]="PONG";
+            json["code"]=200;
             auto resp=HttpResponse::newHttpJsonResponse(json);
+            resp->setStatusCode(k200OK);
             callback(resp);
         }
 
@@ -50,77 +124,139 @@ class UserCtrl : public HttpController<UserCtrl> {
             bioStarSemaphore.release();
         }
 
-        void getCurrentUsers(const HttpRequestPtr &req, function<void(const HttpResponsePtr &)> &&callback){
-            try{
-                pqxx::connection c(databaseConnection);
-                if(!c.is_open()){
-                    Value errorJson;errorJson["error"]="db connection failed";
-                    auto resp=HttpResponse::newHttpJsonResponse(errorJson);
+        void deleteUnusedUsers(const HttpRequestPtr &req, function<void(const HttpResponsePtr &)> &&callback){
+            bioStarSemaphore.acquire();
+            try{                
+                vector<UserBioInfo>databaseUsers;
+                vector<UserBioInfo>deviceUsers;
+                string errorMessage;
+
+                bool success = userListComparable(databaseUsers, deviceUsers, errorMessage);
+                if(!success){
+                    bioStarSemaphore.release();
+                    Value json;
+                    json["error"] = "failed to get user lists";
+                    json["message"] = errorMessage;
+                    json["code"] = 500;
+                    auto resp = HttpResponse::newHttpJsonResponse(json);
+                    resp->setStatusCode(k500InternalServerError);
                     callback(resp);
                     return;
                 }
-                pqxx::work txn(c);
-                string query = R"(WITH _t AS (SELECT id_user, count(DISTINCT finger_id) AS num_fingers FROM billing.dic.users_bio GROUP BY id_user) SELECT _t.* FROM _t INNER JOIN billing.dic.v_users u ON u.id = _t.id_user AND u.active)";
-                pqxx::result r=txn.exec(query);
-                txn.commit();
 
-                Value root(Json::objectValue);
-                Value databaseArray(Json::arrayValue);
-                Value deviceArray(Json::arrayValue);
+                unordered_set<long>dbUserIds;
+                for(const auto& user:databaseUsers){dbUserIds.insert(user.id_user);}
+                vector<string>usersToDelete;
+                for(const auto& deviceUser:deviceUsers){if(dbUserIds.find(deviceUser.id_user)==dbUserIds.end()){usersToDelete.push_back(to_string(deviceUser.id_user));}}
 
-                for(const auto& row:r){
-                    Value rowObj(objectValue);
-                    rowObj["id_user"]=row["id_user"].as<long>();
-                    rowObj["num_fingers"]=row["num_fingers"].as<int>();
-                    databaseArray.append(rowObj);
+                int deletedCount=0;
+                vector<string>failedDeletions;
+                for(const auto& userIdStr:usersToDelete){
+                    int deleteUser=BS2_RemoveUser(context, deviceId, const_cast<char*>(userIdStr.c_str()), static_cast<uint32_t>(1));
+                    if(deleteUser==BS_SDK_SUCCESS){deletedCount++;}
+                    else{failedDeletions.push_back(userIdStr+" error: "+to_string(deleteUser));}
                 }
-            
-                bioStarSemaphore.acquire();
-
-                char* uidListObj=nullptr;
-                uint32_t numUid=0;
-                int getUserResult=BS2_GetUserList(context,deviceId,&uidListObj,&numUid,nullptr);
-                if(getUserResult==BS_SDK_SUCCESS&&numUid>0){
-                    vector<BS2UserBlob> userBlobs(numUid);
-                    for(auto& blob : userBlobs) {memset(&blob, 0, sizeof(BS2UserBlob));}
-                    getUserResult=BS2_GetUserInfos(context, deviceId, uidListObj, numUid, userBlobs.data());
-                    if(getUserResult==BS_SDK_SUCCESS){
-                        for(uint32_t i=0;i<numUid;i++){
-                            Value devObj(objectValue);
-                            string rawUid(userBlobs[i].user.userID);
-                            long parsedId=0;
-                            try{parsedId=stol(rawUid);}
-                            catch(...){parsedId=-1;}
-
-                            devObj["id_user"]=parsedId;
-                            devObj["num_fingers"]=static_cast<int>(userBlobs[i].user.numFingers);
-                            deviceArray.append(devObj);
-
-                        }
-                    }
-                }
-                if(uidListObj!=nullptr){BS2_ReleaseObject(uidListObj);}
 
                 bioStarSemaphore.release();
 
-                root["database"]=databaseArray;
-                root["device"]=deviceArray;
-
-                auto resp = HttpResponse::newHttpJsonResponse(root);
+                Value json;
+                json["status"]=deletedCount>0?"success":"error";
+                json["message"]=deletedCount>0?"couldn't delete "+to_string(deletedCount)+" users":"no users were deleted";
+                json["total_unused"]=static_cast<int>(usersToDelete.size());
+                if(!failedDeletions.empty()){
+                    json["failed_deletions"]=arrayValue;
+                    for(const auto& failed:failedDeletions){json["failed_deletions"].append(failed);}
+                }
+                json["code"]=200;
+                auto resp=HttpResponse::newHttpJsonResponse(json);
+                resp->setStatusCode(k200OK);
                 callback(resp);
             }
-
-            catch (const std::exception& e) {
-                Value errorJson;
-                errorJson["error"] = e.what();
-                auto resp = HttpResponse::newHttpJsonResponse(errorJson);
+            catch(const exception& e){
+                bioStarSemaphore.release();
+                Value json;
+                json["error"]="backend error";
+                json["message"]=e.what();
+                json["code"]=500;
+                auto resp=HttpResponse::newHttpJsonResponse(json);
                 resp->setStatusCode(k500InternalServerError);
                 callback(resp);
             }
         }
 
-        void deleteUnusedUsers(const HttpRequestPtr &req, function<void(const HttpResponsePtr &)> &&callback){
+        void deleteUser(const HttpRequestPtr &req, function<void(const HttpResponsePtr &)> &&callback){
+            bioStarSemaphore.acquire();
 
+            auto idParam = req->getParameter("id");
+            if(idParam.empty()){
+                bioStarSemaphore.release();
+                Value json;
+                json["error"] = "missing id";
+                json["code"] = 400;
+                auto resp = HttpResponse::newHttpJsonResponse(json);
+                resp->setStatusCode(k400BadRequest);
+                callback(resp);
+                return;
+            }
+
+            try{
+                long userId = std::stol(idParam);
+                (void)userId;
+                int deleteUser=BS2_RemoveUser(context, deviceId, &idParam[0], static_cast<uint32_t>(1));
+                if(deleteUser==BS_SDK_SUCCESS){
+                    Value json;
+                    json["status"]="success";
+                    json["message"]="user deleted successfully";
+                    json["code"]=200;
+                    auto resp = HttpResponse::newHttpJsonResponse(json);
+                    resp->setStatusCode(k200OK);
+                    callback(resp);
+                    bioStarSemaphore.release();
+                    return;
+                }
+                else{
+                    Value json;
+                    json["status"]="error";
+                    json["message"]="biostar error: "+to_string(deleteUser);
+                    json["code"]=500;
+                    auto resp=HttpResponse::newHttpJsonResponse(json);
+                    resp->setStatusCode(k500InternalServerError);
+                    callback(resp);
+                    bioStarSemaphore.release();
+                    return;
+                }
+            }
+            catch(const invalid_argument& e){
+                Value json;
+                json["error"] = "no id specified";
+                json["message"] = e.what();
+                json["code"]=400;
+                auto resp = HttpResponse::newHttpJsonResponse(json);
+                resp->setStatusCode(k400BadRequest);
+                bioStarSemaphore.release();
+                callback(resp);
+            }
+            catch(const out_of_range& e){
+                Value json;
+                json["error"] = "id out of range";
+                json["message"] = e.what();
+                json["code"]=400;
+                auto resp = HttpResponse::newHttpJsonResponse(json);
+                resp->setStatusCode(k400BadRequest);
+                bioStarSemaphore.release();
+                callback(resp);
+            }
+
+            catch(const exception& e){
+                Value json;
+                json["error"] = "backend error";
+                json["message"] = e.what();
+                json["code"]=500;
+                auto resp = HttpResponse::newHttpJsonResponse(json);
+                resp->setStatusCode(k500InternalServerError);
+                bioStarSemaphore.release();
+                callback(resp);
+            }
         }
 };
 
@@ -128,8 +264,8 @@ Task<> fetchBioStarData(){
     auto loop = app().getLoop();
     while(true){
         try{
-            uint32_t maxId;
-            uint32_t defaultPageSize=1024;
+            uint32_t maxId=0;
+            uint32_t defaultPageSize=1024; //this is about week's worth of logs
             BS2Event* outEventLogObjs;
             uint32_t numLog;
             
@@ -153,34 +289,42 @@ Task<> fetchBioStarData(){
             catch (const std::exception& e){printf("database error: %s\n", e.what());}
 
             bioStarSemaphore.acquire();
-            int getLog=BS2_GetLog(context, deviceId, maxId, defaultPageSize, &outEventLogObjs, &numLog);
-            if(getLog==BS_SDK_SUCCESS){
-                if(numLog>0&&outEventLogObjs!=nullptr){
-                    printf("starting db transaction to insert %u entries\n", numLog);
-                    pqxx::work txn(c); 
-                    uint32_t inserted = 0;
-                    for(uint32_t i=0;i<numLog;i++){
-                        BS2Event eventLog=outEventLogObjs[i];
-                        int64_t parsedUserId = 0;
-                        string userIdStr(eventLog.userID); 
-                        if (!userIdStr.empty()){try{parsedUserId=stoll(userIdStr);}catch(...){parsedUserId=0;}}
-                        time_t log_raw_time = static_cast<time_t>(eventLog.dateTime); 
-                        char log_time_str[80];
-                        strftime(log_time_str, sizeof(log_time_str), "%Y-%m-%d %H:%M:%S", std::localtime(&log_raw_time));
+            try{
+                int getLog=BS2_GetLog(context, deviceId, maxId, defaultPageSize, &outEventLogObjs, &numLog);
+                if(getLog==BS_SDK_SUCCESS){
+                    if(numLog>0&&outEventLogObjs!=nullptr){
+                        printf("starting db transaction to insert %u entries\n", numLog);
+                        pqxx::work txn(c); 
+                        uint32_t inserted = 0;
+                        for(uint32_t i=0;i<numLog;i++){
+                            BS2Event eventLog=outEventLogObjs[i];
+                            int64_t parsedUserId = 0;
+                            string userIdStr(eventLog.userID); 
+                            if (!userIdStr.empty()){try{parsedUserId=stoll(userIdStr);}catch(...){parsedUserId=0;}}
+                            time_t log_raw_time = static_cast<time_t>(eventLog.dateTime); 
+                            char log_time_str[80];
+                            strftime(log_time_str, sizeof(log_time_str), "%Y-%m-%d %H:%M:%S", std::localtime(&log_raw_time));
 
-                        txn.exec_prepared("insert_attendance",deviceId,eventLog.id,parsedUserId,log_time_str,eventLog.code);
-                        inserted++;
+                            txn.exec_prepared("insert_attendance",deviceId,eventLog.id,parsedUserId,log_time_str,eventLog.code);
+                            inserted++;
+                        }
+                        txn.commit(); 
+                        printf("inserted and committed %u entries successfully!\n", inserted);
+                        BS2_ReleaseObject(outEventLogObjs); 
                     }
-                    txn.commit(); 
-                    printf("inserted and committed %u entries successfully!\n", inserted);
-                    BS2_ReleaseObject(outEventLogObjs); 
+                }
+                else{
+                    printf("fetching error occured!\n");
+                    bioStarSemaphore.release();
+                    co_await sleepCoro(loop, 60s);
+                    continue;
                 }
             }
+            catch(...){bioStarSemaphore.release(); throw;}
         }
         catch(const std::exception& e){
             printf("[ERROR] ran into an exception!!!\n%s",e.what());
         }
-        bioStarSemaphore.release();
         co_await sleepCoro(loop, 60s);
     }
     co_return;
@@ -268,7 +412,7 @@ int main(int argc, char* argv[]){
 
             pqxx::connection c(databaseConnection);
             if(c.is_open()){printf("database connection established successfully, connection: %s\n",databaseConnection);}
-            else{printf("failed to open database at: %s\n",databaseConnection); return 0;}
+            else{printf("failed to open database at: %s\n",databaseConnection); if(context!=NULL){BS2_ReleaseContext(context);}; return 0;}
 
             app().getLoop()->queueInLoop(async_func([]() -> Task<> {
                 co_await fetchBioStarData();
