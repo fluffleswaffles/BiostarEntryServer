@@ -204,6 +204,24 @@ class UserCtrl : public HttpController<UserCtrl> {
                 (void)userId;
                 int deleteUser=BS2_RemoveUser(context, deviceId, &idParam[0], static_cast<uint32_t>(1));
                 if(deleteUser==BS_SDK_SUCCESS){
+                    pqxx::connection c(databaseConnection);
+                    if(!c.is_open()){
+                        Value json;
+                        json["status"]="error";
+                        json["message"]="database error: "+to_string(deleteUser);
+                        json["code"]=500;
+                        auto resp=HttpResponse::newHttpJsonResponse(json);
+                        resp->setStatusCode(k500InternalServerError);
+                        callback(resp);
+                        bioStarSemaphore.release();
+                        return;
+                    }
+
+                    pqxx::work txn(c);
+                    string query = "DELETE FROM dic.users_bio WHERE id_user="+to_string(userId);
+                    pqxx::result r=txn.exec(query);
+                    txn.commit();
+
                     Value json;
                     json["status"]="success";
                     json["message"]="user deleted successfully";
