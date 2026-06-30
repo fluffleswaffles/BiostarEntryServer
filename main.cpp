@@ -10,6 +10,10 @@
 #include <semaphore>
 #include <pqxx/pqxx>
 #include <cctype>
+#include <vector>
+#include <string>
+#include <memory>
+#include <algorithm>
 
 using namespace std;
 using namespace std::chrono_literals;
@@ -26,6 +30,105 @@ struct UserBioInfo {
     long id_user;
     int num_fingers;
 };
+
+class UserFingerprint{
+public:
+    int fingerIndex=0;
+    int flag=0;
+    vector<unsigned char> data;
+    UserFingerprint()=default;
+    UserFingerprint(int index, int flag, const vector<vector<unsigned char>>& templates):fingerIndex(index),flag(flag){
+        data.resize(BS2_FINGER_TEMPLATE_SIZE * BS2_TEMPLATE_PER_FINGER);
+        for(size_t i = 0; i < templates.size() && i < BS2_TEMPLATE_PER_FINGER; ++i){
+            size_t offset=BS2_FINGER_TEMPLATE_SIZE*i;
+            size_t copySize=std::min(templates[i].size(), (size_t)BS2_FINGER_TEMPLATE_SIZE);
+            copy(templates[i].begin(), templates[i].begin()+copySize,data.begin() + offset);
+            if(copySize<BS2_FINGER_TEMPLATE_SIZE){fill(data.begin()+offset+copySize,data.begin()+offset+BS2_FINGER_TEMPLATE_SIZE, 0);}
+        }
+    }
+};
+
+class User{
+public:
+    int userId=0;
+    int formatVersion=0;
+    int flag=0;
+    int version=0;
+    int fingerChecksum=0;
+    int faceChecksum=0;
+    int numCards=0;
+    int numFingers=0;
+    int numFaces=0;
+    string userName = "";
+    vector<UserFingerprint> userFingersPrint;
+};
+
+vector<unsigned char> base64_decode(const string& in){
+    vector<unsigned char> out;
+    vector<int> T(256, -1);
+    for(int i=0; i<64; i++){T["ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"[i]]=i;}
+    int val = 0;
+    int valb = -8;
+    for (unsigned char c : in){
+        if(T[c] == -1){continue;} 
+        val = (val << 6) + T[c];
+        valb += 6;
+        if(valb >= 0){out.push_back(static_cast<unsigned char>((val >> valb)&0xFF));}
+    }
+    return out;
+}
+
+bool getUserFP(int userId,vector<UserFingerprint>& fingerprints){
+    pqxx::connection c(databaseConnection);
+    if(!c.is_open()){
+        printf("database is not open\n");
+        return false;
+    }
+    pqxx::work txn(c);
+    string query = "SELECT finger_id, finger_print_id, fp_template FROM dic.users_bio WHERE id_user="+to_string(userId);
+    pqxx::result r=txn.exec(query);
+    txn.commit();
+    if(r.empty()){printf("empty result from db\n");return false;}
+    map<int, vector<vector<unsigned char>>> fingerGroups;
+
+    for(const auto& row : r){
+        int fingerId = row["finger_id"].as<int>();
+        string fpTemplate=row["fp_template"].as<string>();
+        vector<unsigned char> templateData=base64_decode(fpTemplate);
+        fingerGroups[fingerId].push_back(move(templateData));
+    }
+    for(auto& [fingerId, templates] : fingerGroups){fingerprints.emplace_back(fingerId, 0, templates);}
+    return !fingerprints.empty();
+}
+
+bool getUsersToUpload(vector<User>& bioUsers, bool all){
+    pqxx::connection c(databaseConnection);
+    if(!c.is_open()){
+        printf("database is not open\n");
+        return false;
+    }
+    pqxx::work txn(c);
+    string query = R"(WITH _t AS (SELECT id_user, count(DISTINCT finger_id) AS num_fingers FROM billing.dic.users_bio GROUP BY id_user) SELECT _t.* FROM _t INNER JOIN billing.dic.v_users u ON u.id = _t.id_user AND u.active)";
+    if(!all){query+=R"(INNER JOIN dic.users_bio_upd bu ON bu.id_user = _t.id_user AND bu.date_scan > COALESCE(bu.date_enroll, '19000101'::date))";}
+    pqxx::result r=txn.exec(query);
+    txn.commit();
+
+    if(r.empty()){printf("empty result from db\n");return false;}
+    printf("%zu rows from db\n",r.size());
+    for(const auto& row : r){
+        int idUser = row["id_user"].as<int>();
+        int numFingers = row["num_fingers"].as<int>();
+        vector<UserFingerprint> fps;
+        if(!getUserFP(idUser, fps)){printf("no fingerprints for user %d, skipping\n", idUser);continue;}
+        User user;
+        user.userId = idUser;
+        user.numFingers = numFingers;
+        user.userFingersPrint = move(fps);
+        bioUsers.push_back(move(user));
+    }
+    printf("%zu users ready for upload\n", bioUsers.size());
+    return !bioUsers.empty();
+}
 
 bool userListComparable(std::vector<UserBioInfo>& databaseUsers,std::vector<UserBioInfo>& deviceUsers,std::string& errorMessage){
     try{
