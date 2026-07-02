@@ -259,7 +259,7 @@ vector<UserUploadResult> UploadUsers(vector<User> bioUsers){
         if(user.numFingers>0){
             userBlob[0].fingerObjs=new BS2Fingerprint[user.numFingers];
             BS2Fingerprint* currFingerObjs=userBlob[0].fingerObjs;
-            for(const auto& ufp : bioUser.userFingersPrint){
+            for(const auto& ufp : bioUser.userFingersPrint){ //possible heap buffer overflow, fix later TODO TODO TODO TODO TODO
                 unsigned char fingerIndex=static_cast<unsigned char>(ufp.fingerIndex);
                 unsigned char fingerFlag=static_cast<unsigned char>(ufp.flag);
                 auto templateData = ufp.data;
@@ -284,6 +284,7 @@ vector<UserUploadResult> UploadUsers(vector<User> bioUsers){
         if(userBlob[0].fingerObjs!=nullptr){delete[] userBlob[0].fingerObjs;}
         if(userBlob[0].faceObjs!=nullptr){delete[] userBlob[0].faceObjs;}
     }
+    return uur;
 }
 
 class UserCtrl : public HttpController<UserCtrl> {
@@ -291,7 +292,8 @@ class UserCtrl : public HttpController<UserCtrl> {
         METHOD_LIST_BEGIN
             ADD_METHOD_TO(UserCtrl::pingEndpoint, "/ping", Get); 
             ADD_METHOD_TO(UserCtrl::syncHandler, "/enroll/sync", Post);
-            ADD_METHOD_TO(UserCtrl::deleteUnusedUsers,"/enroll/deleteUnused",Delete);
+            ADD_METHOD_TO(UserCtrl::deleteUnusedUsers,"/enroll/deleteUnused",Delete); //WORKS BUT SENDS BACK SAD RESULTS
+            // {"code":200,"message":"couldn't delete 64 users","status":"success","total_unused":64} <- means it worked
             ADD_METHOD_TO(UserCtrl::deleteUser,"/enroll/deleteUser",Delete);
         METHOD_LIST_END
 
@@ -375,7 +377,10 @@ class UserCtrl : public HttpController<UserCtrl> {
 
             pqxx::work txn(c);
             for(const auto& item : uploadResult){
-                string query="UPDATE billing.dic.users_bio_upd SET date_enroll="+txn.quote(item.getUpdateTime())+"WHERE id_user="+txn.quote(item.getUserId())+";";
+                auto time_t = chrono::system_clock::to_time_t(item.getUpdateTime());
+                char buffer[64];
+                strftime(buffer, sizeof(buffer), "%Y-%m-%d %H:%M:%S", localtime(&time_t));
+                string query="UPDATE billing.dic.users_bio_upd SET date_enroll=" + txn.quote(string(buffer)) + " WHERE id_user=" + txn.quote(item.getUserId()) + ";";
                 txn.exec(query);
             }
             txn.commit();
@@ -396,7 +401,9 @@ class UserCtrl : public HttpController<UserCtrl> {
                 vector<UserBioInfo>deviceUsers;
                 string errorMessage;
 
+                bioStarSemaphore.release();
                 bool success = userListComparable(databaseUsers, deviceUsers, errorMessage);
+                bioStarSemaphore.acquire();
                 if(!success){
                     bioStarSemaphore.release();
                     Value json;
@@ -425,9 +432,23 @@ class UserCtrl : public HttpController<UserCtrl> {
                 bioStarSemaphore.release();
 
                 Value json;
-                json["status"]=deletedCount>0?"success":"error";
-                json["message"]=deletedCount>0?"couldn't delete "+to_string(deletedCount)+" users":"no users were deleted";
+                if(deletedCount > 0 && failedDeletions.empty()){
+                    json["status"]="success";
+                    json["message"]="successfully deleted "+to_string(deletedCount)+" users";
+                }
+                else if(deletedCount > 0 && !failedDeletions.empty()){
+                    json["status"]="partial";
+                    json["message"]="deleted "+to_string(deletedCount)+" users. failed to delete "+to_string(failedDeletions.size())+" users";
+                }
+                else{
+                    json["status"]="error";
+                    json["message"]="no users were deleted";
+                }
+                
                 json["total_unused"]=static_cast<int>(usersToDelete.size());
+                json["deleted_count"] = deletedCount;
+                json["failed_count"] = static_cast<int>(failedDeletions.size());
+                
                 if(!failedDeletions.empty()){
                     json["failed_deletions"]=arrayValue;
                     for(const auto& failed:failedDeletions){json["failed_deletions"].append(failed);}
@@ -595,6 +616,7 @@ Task<> fetchBioStarData(){
                         printf("inserted and committed %u entries successfully!\n", inserted);
                         BS2_ReleaseObject(outEventLogObjs); 
                     }
+                    bioStarSemaphore.release();
                 }
                 else{
                     printf("fetching error occured!\n");
