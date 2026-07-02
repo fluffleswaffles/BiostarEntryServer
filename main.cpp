@@ -23,6 +23,7 @@ using namespace Json;
 uint32_t deviceId;
 const char* databaseConnection;
 void* context;
+BS2SimpleDeviceInfo deviceInfo;
 
 binary_semaphore bioStarSemaphore(1);
 
@@ -42,6 +43,7 @@ public:
         for(size_t i = 0; i < templates.size() && i < BS2_TEMPLATE_PER_FINGER; ++i){
             size_t offset=BS2_FINGER_TEMPLATE_SIZE*i;
             size_t copySize=std::min(templates[i].size(), (size_t)BS2_FINGER_TEMPLATE_SIZE);
+            if (templates[i].size() != BS2_FINGER_TEMPLATE_SIZE){printf("template size %zu != expected %d\n", templates[i].size(), BS2_FINGER_TEMPLATE_SIZE);}
             copy(templates[i].begin(), templates[i].begin()+copySize,data.begin() + offset);
             if(copySize<BS2_FINGER_TEMPLATE_SIZE){fill(data.begin()+offset+copySize,data.begin()+offset+BS2_FINGER_TEMPLATE_SIZE, 0);}
         }
@@ -59,8 +61,21 @@ public:
     int numCards=0;
     int numFingers=0;
     int numFaces=0;
+    BS2UserSetting userSetting;
     string userName = "";
     vector<UserFingerprint> userFingersPrint;
+};
+
+class UserUploadResult {
+    int userId = 0;
+    chrono::sys_time<chrono::milliseconds> updateTime;
+    int result = 0;
+
+public:
+    UserUploadResult(int userId, int result) : userId(userId), updateTime(std::chrono::time_point_cast<std::chrono::milliseconds>(std::chrono::system_clock::now())), result(result){}
+    int getUserId() const{return userId;}
+    chrono::sys_time<chrono::milliseconds> getUpdateTime() const{return updateTime;}
+    int getResult() const{return result;}
 };
 
 vector<unsigned char> base64_decode(const string& in){
@@ -85,7 +100,7 @@ bool getUserFP(int userId,vector<UserFingerprint>& fingerprints){
         return false;
     }
     pqxx::work txn(c);
-    string query = "SELECT finger_id, finger_print_id, fp_template FROM dic.users_bio WHERE id_user="+to_string(userId);
+    string query = "SELECT finger_id, finger_print_id, fp_template FROM billing.dic.users_bio WHERE id_user="+to_string(userId);
     pqxx::result r=txn.exec(query);
     txn.commit();
     if(r.empty()){printf("empty result from db\n");return false;}
@@ -109,7 +124,7 @@ bool getUsersToUpload(vector<User>& bioUsers, bool all){
     }
     pqxx::work txn(c);
     string query = R"(WITH _t AS (SELECT id_user, count(DISTINCT finger_id) AS num_fingers FROM billing.dic.users_bio GROUP BY id_user) SELECT _t.* FROM _t INNER JOIN billing.dic.v_users u ON u.id = _t.id_user AND u.active)";
-    if(!all){query+=R"(INNER JOIN dic.users_bio_upd bu ON bu.id_user = _t.id_user AND bu.date_scan > COALESCE(bu.date_enroll, '19000101'::date))";}
+    if(!all){query+=R"(INNER JOIN billing.dic.users_bio_upd bu ON bu.id_user = _t.id_user AND bu.date_scan > COALESCE(bu.date_enroll, '19000101'::date))";}
     pqxx::result r=txn.exec(query);
     txn.commit();
 
@@ -195,12 +210,87 @@ bool userListComparable(std::vector<UserBioInfo>& databaseUsers,std::vector<User
     }
 }
 
+vector<UserUploadResult> UploadUsers(vector<User> bioUsers){
+    vector<UserUploadResult> uur;
+    for(int i=0;i<bioUsers.size();i++){
+        User& bioUser=bioUsers[i];
+        BS2User user;
+        memset(&user, 0, sizeof(BS2User));
+
+        /*there might be an error if SDK expects a null terminator at the end of byte array*/
+        string userIdStr=to_string(bioUser.userId);
+        size_t copyLen=min(userIdStr.length(),(size_t)BS2_USER_ID_SIZE-1);
+        memcpy(user.userID, userIdStr.c_str(), copyLen);
+        //user->userID[copyLen] = '\0'; uncimment this if stuff breaks
+
+        user.formatVersion=static_cast<uint8_t>(bioUser.formatVersion);
+        user.flag=static_cast<uint8_t>(bioUser.flag);
+        user.version=static_cast<uint8_t>(bioUser.version);
+        user.fingerChecksum=static_cast<uint8_t>(bioUser.fingerChecksum);
+        user.faceChecksum=static_cast<uint8_t>(bioUser.faceChecksum);
+
+        user.numCards=deviceInfo.cardSupported ? static_cast<unsigned char>(bioUser.numCards) : 0;
+        user.numFingers=deviceInfo.fingerSupported ? static_cast<unsigned char>(bioUser.numFingers) : 0;
+        user.numFaces=deviceInfo.faceSupported ? static_cast<unsigned char>(bioUser.numFaces) : 0;
+
+        BS2UserBlob userBlob[1];
+        userBlob[0].user=user;
+        userBlob[0].setting.startTime=static_cast<unsigned int>(bioUser.userSetting.startTime);
+        userBlob[0].setting.endTime=static_cast<unsigned int>(bioUser.userSetting.endTime);
+        userBlob[0].setting.fingerAuthMode=static_cast<unsigned char>(bioUser.userSetting.fingerAuthMode);
+        userBlob[0].setting.cardAuthMode=static_cast<unsigned char>(bioUser.userSetting.cardAuthMode);
+        userBlob[0].setting.idAuthMode=static_cast<unsigned char>(bioUser.userSetting.idAuthMode);
+        userBlob[0].setting.securityLevel=static_cast<unsigned char>(bioUser.userSetting.securityLevel);
+
+        fill_n(userBlob[0].user_name, BS2_USER_NAME_LEN, 0); //user_name not name like in docs (i'm guessing)
+        if(static_cast<bool>(deviceInfo.userNameSupported)){
+            string& userNameStr=bioUser.userName;
+            size_t copyLength=min(userNameStr.length(),static_cast<size_t>(BS2_USER_NAME_LEN));
+            memcpy(userBlob[0].user_name,userNameStr.c_str(),copyLength);
+        }
+
+        userBlob[0].user_photo.size=0;
+        fill_n(userBlob[0].user_photo.data, BS2_USER_PHOTO_SIZE, 0);//no photos
+        fill_n(userBlob[0].pin, BS2_PIN_HASH_SIZE, 0); // no pins
+        user.numCards>0 ? userBlob[0].cardObjs=new BS2CSNCard[user.numCards] : userBlob[0].cardObjs=nullptr; //no cards
+        userBlob[0].faceObjs=nullptr; //no faces
+        fill_n(userBlob[0].accessGroupId, BS2_MAX_ACCESS_GROUP_PER_USER, 0); //no access groups
+
+        if(user.numFingers>0){
+            userBlob[0].fingerObjs=new BS2Fingerprint[user.numFingers];
+            BS2Fingerprint* currFingerObjs=userBlob[0].fingerObjs;
+            for(const auto& ufp : bioUser.userFingersPrint){
+                unsigned char fingerIndex=static_cast<unsigned char>(ufp.fingerIndex);
+                unsigned char fingerFlag=static_cast<unsigned char>(ufp.flag);
+                auto templateData = ufp.data;
+
+                unsigned char* bytePtr=reinterpret_cast<unsigned char*>(currFingerObjs);
+                *bytePtr=fingerIndex;bytePtr++;
+                *bytePtr=fingerFlag;bytePtr+=3;
+                size_t templateSize=BS2_TEMPLATE_PER_FINGER*BS2_FINGER_TEMPLATE_SIZE;
+                memcpy(bytePtr,templateData.data(),templateSize);
+
+                bytePtr+=templateSize;
+                currFingerObjs=reinterpret_cast<BS2Fingerprint*>(bytePtr);
+            }
+        }
+        else{userBlob[0].fingerObjs=nullptr;}
+
+        int enrollResult=BS2_EnrolUser(context,deviceId,userBlob,1,1);
+        enrollResult==BS_SDK_SUCCESS ? uur.emplace_back(bioUser.userId,1) : uur.emplace_back(bioUser.userId,0);
+
+        // cleanup
+        if(userBlob[0].cardObjs!=nullptr){delete[] userBlob[0].cardObjs;}
+        if(userBlob[0].fingerObjs!=nullptr){delete[] userBlob[0].fingerObjs;}
+        if(userBlob[0].faceObjs!=nullptr){delete[] userBlob[0].faceObjs;}
+    }
+}
+
 class UserCtrl : public HttpController<UserCtrl> {
     public:
         METHOD_LIST_BEGIN
             ADD_METHOD_TO(UserCtrl::pingEndpoint, "/ping", Get); 
-            ADD_METHOD_TO(UserCtrl::syncHandlerSingle, "/enroll/sync", Post);
-            ADD_METHOD_TO(UserCtrl::syncHandlerAll, "/enroll/sync-all", Post);
+            ADD_METHOD_TO(UserCtrl::syncHandler, "/enroll/sync", Post);
             ADD_METHOD_TO(UserCtrl::deleteUnusedUsers,"/enroll/deleteUnused",Delete);
             ADD_METHOD_TO(UserCtrl::deleteUser,"/enroll/deleteUser",Delete);
         METHOD_LIST_END
@@ -215,16 +305,88 @@ class UserCtrl : public HttpController<UserCtrl> {
             callback(resp);
         }
 
-        void syncHandlerSingle(const HttpRequestPtr &req, function<void(const HttpResponsePtr &)> &&callback){
+        void syncHandler(const HttpRequestPtr &req, function<void(const HttpResponsePtr &)> &&callback){
             bioStarSemaphore.acquire();
-            //do stuff
-            bioStarSemaphore.release();
-        }
+            auto allParam = req->getParameter("all");
+            if(allParam.empty()){
+                bioStarSemaphore.release();
+                Value json;
+                json["error"] = "missing parameters";
+                json["code"] = 400;
+                auto resp = HttpResponse::newHttpJsonResponse(json);
+                resp->setStatusCode(k400BadRequest);
+                callback(resp);
+                return;
+            }
+            vector<User> bioUsers;
+            bool allCheck;
+            istringstream(allParam)>>boolalpha>>allCheck;
+            if(!getUsersToUpload(bioUsers,allCheck)){
+                Value json;
+                json["status"]="success";
+                json["message"]="no users to sync";
+                json["code"]=200;
+                auto resp=HttpResponse::newHttpJsonResponse(json);
+                resp->setStatusCode(k200OK);
+                callback(resp);
+                bioStarSemaphore.release();
+                return;
+            }
 
-        void syncHandlerAll(const HttpRequestPtr &req, function<void(const HttpResponsePtr &)> &&callback){
-            bioStarSemaphore.acquire();
-            //do stuff
+            vector<UserUploadResult> uploadResult;
+            
+            try{uploadResult=UploadUsers(bioUsers);}
+            catch(const exception& e){
+                Value json;
+                json["status"]="error";
+                json["message"]=e.what();
+                json["code"]=500;
+                auto resp=HttpResponse::newHttpJsonResponse(json);
+                resp->setStatusCode(k500InternalServerError);
+                callback(resp);
+                bioStarSemaphore.release();
+                return;
+            }
+
             bioStarSemaphore.release();
+
+            if(uploadResult.size()==0||uploadResult.empty()){
+                Value json;
+                json["status"]="error";
+                json["message"]="no users to upload";
+                json["code"]=400;
+                auto resp=HttpResponse::newHttpJsonResponse(json);
+                resp->setStatusCode(k400BadRequest);
+                callback(resp);
+                return;
+            }
+
+            pqxx::connection c(databaseConnection);
+            if(!c.is_open()){
+                Value json;
+                json["status"]="error";
+                json["message"]="database error";
+                json["code"]=500;
+                auto resp=HttpResponse::newHttpJsonResponse(json);
+                resp->setStatusCode(k500InternalServerError);
+                callback(resp);
+                return;
+            }
+
+            pqxx::work txn(c);
+            for(const auto& item : uploadResult){
+                string query="UPDATE billing.dic.users_bio_upd SET date_enroll="+txn.quote(item.getUpdateTime())+"WHERE id_user="+txn.quote(item.getUserId())+";";
+                txn.exec(query);
+            }
+            txn.commit();
+
+            Value json;
+            json["status"]="success";
+            json["message"]=to_string(uploadResult.size())+"uploaded";
+            json["code"]=200;
+            auto resp=HttpResponse::newHttpJsonResponse(json);
+            resp->setStatusCode(k200OK);
+            callback(resp);
         }
 
         void deleteUnusedUsers(const HttpRequestPtr &req, function<void(const HttpResponsePtr &)> &&callback){
@@ -321,7 +483,7 @@ class UserCtrl : public HttpController<UserCtrl> {
                     }
 
                     pqxx::work txn(c);
-                    string query = "DELETE FROM dic.users_bio WHERE id_user="+to_string(userId);
+                    string query = "DELETE FROM billing.dic.users_bio WHERE id_user="+to_string(userId);
                     pqxx::result r=txn.exec(query);
                     txn.commit();
 
@@ -518,7 +680,14 @@ int main(int argc, char* argv[]){
                                 deviceId=deviceList[0];
                                 printf("connecting to the device id: %u\n",deviceId);
                                 int deviceConnection=BS2_ConnectDevice(context, deviceId);
-                                if(deviceConnection==BS_SDK_SUCCESS){printf("the device was successfully connected!\n");}
+                                if(deviceConnection==BS_SDK_SUCCESS){
+                                    printf("the device was successfully connected!\n");
+                                    int infoResult=BS2_GetDeviceInfo(context,deviceId,&deviceInfo);
+                                    if(infoResult==BS_SDK_SUCCESS){
+                                        printf("device info:\n");
+                                        printf("ip: %d\nport:%d\nconnected ip:%d\nmax users:%d\n",deviceInfo.ipv4Address,deviceInfo.port,deviceInfo.connectedIP,deviceInfo.maxNumOfUser);
+                                    }
+                                }
                                 else{printf("couldn't connect to the device ID: %u\n please ensure that your IP matches the one in the device settings\n",deviceId);}
                             }
                             
