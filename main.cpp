@@ -690,6 +690,8 @@ class UserCtrl : public HttpController<UserCtrl> {
                         image["format"]=row["fp_image_format"].as<string>();
                         image["data"]=row["fp_image_data"].as<string>();
 
+                        fpData["image"] = image;
+
                         if(fingerPrintId==1){fpObject["fingerPrint1"]=fpData;}
                         else if(fingerPrintId==2){fpObject["fingerPrint2"]=fpData;}
                     }
