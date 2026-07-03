@@ -83,23 +83,21 @@ async function loadAllUsers() {
             throw new Error(data.message || 'Ошибка сервера');
         }
 
-        const users = data.data || [];
-        
-        // Строим карту отделов из is_group записей
-        state.deptMap = {};
-        users.forEach(item => {
-            if (item.is_group) {
-                // Сохраняем отдел по его id (он же будет cpt для пользователей)
-                state.deptMap[item.id] = {
-                    id: item.id,
-                    title: item.title || 'Отдел ' + item.id,
-                    cpt: item.id,
-                    is_group: true
-                };
-            }
-        });
+        const usersData = data.data || {};
+        const users = Array.isArray(usersData) ? usersData : Object.values(usersData);
 
-        // Сохраняем всех пользователей (включая группы)
+        const depts = users.filter(item => item.is_group).sort((a, b) => a.id - b.id);
+        
+        state.deptMap = {};
+
+        depts.forEach((dept, index) => {
+            const cpt = String(index + 1);
+            state.deptMap[cpt] = {
+                id: dept.id,
+                title: dept.title,
+                is_group: true
+            };
+        });
         state.allUsers = users;
         
         renderDeptTree(state.allUsers);
@@ -136,16 +134,20 @@ function renderDeptTree(users) {
     const usersWithoutDept = [];
 
     users.forEach(user => {
-        if (user.is_group) return;
+        if (user.is_group) {
+            return;
+        }
 
         const cpt = user.cpt || 0;
+        
         if (cpt === 0) {
             usersWithoutDept.push(user);
         } else {
-            if (!groups[cpt]) {
-                groups[cpt] = [];
+            const cptKey = String(cpt);
+            if (!groups[cptKey]) {
+                groups[cptKey] = [];
             }
-            groups[cpt].push(user);
+            groups[cptKey].push(user);
         }
     });
 
@@ -217,7 +219,7 @@ function renderDeptTree(users) {
         });
         html += `</div>`;
     }
-
+    
     deptTree.innerHTML = html;
 
     if (state.selectedUserId) {
