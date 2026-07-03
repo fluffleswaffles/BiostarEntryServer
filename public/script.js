@@ -327,7 +327,6 @@ function renderFingerprints(fingerData, userId) {
     let html = '';
     fingerData.forEach(fp => {
         const fingerId = fp.id || '?';
-        const accepted = fp.accepted ? 'Принят' : 'Ожидает';
         const fp1 = fp.fingerPrint1 || null;
         const fp2 = fp.fingerPrint2 || null;
 
@@ -344,7 +343,6 @@ function renderFingerprints(fingerData, userId) {
                 <div class="fingerprint-info">
                     <span class="finger-icon"><img src="assets/icons/fingerprint.png" alt="Отпечаток" width="20" height="20" style="vertical-align:middle;"></span>
                     <span class="finger-id">Палец #${fingerId}</span>
-                    <span class="finger-detail">${accepted}</span>
                     ${hasFp1 ? '<span class="finger-detail">· Шаблон 1 ✓</span>' : '<span class="finger-detail">· Шаблон 1 ×</span>'}
                     ${hasFp2 ? '<span class="finger-detail">· Шаблон 2 ✓</span>' : '<span class="finger-detail">· Шаблон 2 ×</span>'}
                 </div>
