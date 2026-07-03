@@ -2,3 +2,4 @@ include/
 lib/
 bin/
 .vscode/
+public/assets/logo.png

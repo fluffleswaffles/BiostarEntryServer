@@ -896,6 +896,8 @@ int main(int argc, char* argv[]){
             }));
 
             printf("starting web server\nlistening on port %d\n",serverPort);
+            drogon::app().setDocumentRoot("./public"); 
+            drogon::app().setStaticFilesCacheTime(0); 
             drogon::app().addListener("0.0.0.0", serverPort).run();
         }
         else{
