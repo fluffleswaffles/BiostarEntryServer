@@ -510,6 +510,56 @@ function resetScanModal() {
     renderScanSummary([]);
 }
 
+async function saveAndSyncUserScans(userId) {
+    if (!userId || !Array.isArray(state.scanSteps) || state.scanSteps.length === 0) {
+        showToast('Сначала выполните два скана', 'info');
+        return false;
+    }
+
+    if (scanModalStatus) scanModalStatus.textContent = 'Сохранение...';
+    if (scanModalMessage) scanModalMessage.textContent = 'Сохраняем отпечатки и отправляем их на устройство';
+    if (scanModalHint) scanModalHint.textContent = 'Пожалуйста, подождите';
+    renderScanProgress(2);
+
+    try {
+        const saveResp = await fetch(API_BASE + '/enroll/scanToDb', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                userId,
+                scans: buildScanPayloads(state.scanSteps)
+            })
+        });
+        if (!saveResp.ok) {
+            const errorBody = await saveResp.json().catch(() => ({}));
+            throw new Error(errorBody.message || errorBody.error || 'Ошибка сохранения данных');
+        }
+
+        const resp = await fetch(API_BASE + '/enroll/sync?all=false', { method: 'POST' });
+        if (!resp.ok) {
+            const errorBody = await resp.json().catch(() => ({}));
+            throw new Error(errorBody.message || errorBody.error || 'Ошибка синхронизации');
+        }
+
+        state.scanSteps = [];
+        setSyncButtonVisible(false);
+        renderScanProgress(3);
+        if (scanModalStatus) scanModalStatus.textContent = 'Сохранение завершено';
+        if (scanModalMessage) scanModalMessage.textContent = 'Данные успешно сохранены и отправлены на устройство';
+        if (scanModalHint) scanModalHint.textContent = 'Можете закрыть окно';
+        showToast('Сохранение и синхронизация запущены', 'success');
+        await loadAllUsers();
+        return true;
+    } catch (e) {
+        console.error('saveAndSyncUserScans error:', e);
+        if (scanModalStatus) scanModalStatus.textContent = e.message;
+        if (scanModalMessage) scanModalMessage.textContent = 'Не удалось сохранить данные.';
+        if (scanModalHint) scanModalHint.textContent = 'Проверьте соединение и повторите попытку';
+        showToast('Ошибка синхронизации: ' + e.message, 'error');
+        throw e;
+    }
+}
+
 function openScanModal(userId) {
     if (!userId || !scanModal) return;
     state.selectedUserId = userId;
@@ -558,8 +608,8 @@ async function runScanStep() {
         setSyncButtonVisible(true);
         scanModalStatus.textContent = 'Сканирование завершено';
         scanModalMessage.textContent = 'Оба отпечатка получены. Их можно сохранить и синхронизировать';
-        scanModalHint.textContent = 'После этого нажмите кнопку синхронизации, чтобы сохранить данные и отправить их на устройство';
-        scanModalPrimaryBtn.textContent = 'Готово';
+        scanModalHint.textContent = 'Нажмите Сохранить, чтобы отправить данные';
+        scanModalPrimaryBtn.textContent = 'Сохранить';
         scanModalPrimaryBtn.disabled = false;
         scanModalSecondaryBtn.disabled = false;
         showToast('Сканирование завершено', 'success');
@@ -601,10 +651,21 @@ document.addEventListener('keydown', function(event) {
 });
 
 if (scanModalPrimaryBtn) {
-    scanModalPrimaryBtn.addEventListener('click', function() {
+    scanModalPrimaryBtn.addEventListener('click', async function() {
         if (scanModal && scanModal.hidden) return;
-        if (scanModalPrimaryBtn.textContent === 'Готово') {
-            closeScanModal();
+        if (scanModalPrimaryBtn.textContent === 'Сохранить') {
+            const userId = Number(scanModal.dataset.userId || state.selectedUserId);
+            scanModalPrimaryBtn.disabled = true;
+            scanModalSecondaryBtn.disabled = true;
+            try {
+                const saved = await saveAndSyncUserScans(userId);
+                if (saved) {
+                    closeScanModal();
+                }
+            } finally {
+                scanModalPrimaryBtn.disabled = false;
+                scanModalSecondaryBtn.disabled = false;
+            }
             return;
         }
         runScanStep();
@@ -625,37 +686,10 @@ if (scanModalClose) {
 if (btnSyncUsers) {
     btnSyncUsers.addEventListener('click', async function() {
         const userId = Number(scanModal.dataset.userId || state.selectedUserId);
-        if (!userId || state.scanSteps.length === 0) {
-            showToast('Сначала выполните два скана', 'info');
-            return;
-        }
         try {
-            const saveResp = await fetch(API_BASE + '/enroll/scanToDb', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                    userId,
-                    scans: buildScanPayloads(state.scanSteps)
-                })
-            });
-            if (!saveResp.ok) {
-                const errorBody = await saveResp.json().catch(() => ({}));
-                throw new Error(errorBody.message || errorBody.error || 'Ошибка сохранения данных');
-            }
-
-            const resp = await fetch(API_BASE + '/enroll/sync?all=false', { method: 'POST' });
-            if (!resp.ok) {
-                const errorBody = await resp.json().catch(() => ({}));
-                throw new Error(errorBody.message || errorBody.error || 'Ошибка синхронизации');
-            }
-
-            state.scanSteps = [];
-            setSyncButtonVisible(false);
-            showToast('Сохранение и синхронизация запущены', 'success');
-            await loadAllUsers();
+            await saveAndSyncUserScans(userId);
         } catch (e) {
             console.error('syncUsers error:', e);
-            showToast('Ошибка синхронизации: ' + e.message, 'error');
         }
     });
 }

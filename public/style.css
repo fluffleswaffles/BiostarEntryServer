@@ -287,9 +287,14 @@ body {
     }
 
     .modal-image img {
-        width: min(220px, 60vw);
+        width: 240px;
         max-width: 100%;
         height: auto;
+        border-radius: 10px;
+        /* border: 1px solid #d0d8e0; */
+        /* background: #ffffff; */
+        /* padding: 6px; */
+        image-rendering: auto;
     }
 
     .step-pill-row {
@@ -824,25 +829,25 @@ body.modal-open {
     color: #666;
 }
 
-.modal-image {
-    display: flex;
-    justify-content: center;
-    margin-bottom: 14px;
-    padding: 8px;
-    border-radius: 12px;
-    border: 1px solid #d0d8e0;
-    background: linear-gradient(to bottom, #f8fafc 0%, #edf2f7 100%);
-    box-shadow: inset 0 1px 2px rgba(255,255,255,0.8), inset 0 -1px 2px rgba(0,0,0,0.04);
+.modal-image img {
+    width: 240px;
+    max-width: 100%;
+    height: auto;
+    border-radius: 10px;
+    /* border: 1px solid #d0d8e0; */
+    /* background: #ffffff; */
+    /* padding: 6px; */
+    image-rendering: auto;
 }
 
 .modal-image img {
     width: 240px;
     max-width: 100%;
     height: auto;
-    border-radius: 10px;
-    border: 1px solid #d0d8e0;
+    /* border-radius: 10px; */
+    /* border: 1px solid #d0d8e0; */
     background: #ffffff;
-    padding: 6px;
+    /* padding: 6px; */
     image-rendering: auto;
 }
 
@@ -1004,6 +1009,8 @@ body.modal-open {
     gap: 16px;
     padding: 8px 12px 12px 44px;
     flex-wrap: wrap;
+    justify-content: space-around;
+    align-content: center;
 }
 
 .fingerprint-image {
@@ -1041,7 +1048,7 @@ body.modal-open {
 }
 
 .fingerprint-images {
-    padding: 4px 12px 12px 44px;
+    padding: 0px 0px 10px 0px;
 }
 
 .mt-10 { margin-top: 10px; }

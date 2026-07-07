@@ -221,7 +221,7 @@ bool getUsersToUpload(vector<User>& bioUsers, bool all){
     }
     pqxx::work txn(c);
     string query = R"(WITH _t AS (SELECT id_user, count(DISTINCT finger_id) AS num_fingers FROM billing.dic.users_bio GROUP BY id_user) SELECT _t.* FROM _t INNER JOIN billing.dic.v_users u ON u.id = _t.id_user AND u.active)";
-    if(!all){query+=R"(INNER JOIN billing.dic.users_bio_upd bu ON bu.id_user = _t.id_user AND bu.date_scan > COALESCE(bu.date_enroll, '19000101'::date))";}
+    if(!all){query+=R"( INNER JOIN billing.dic.users_bio_upd bu ON bu.id_user = _t.id_user AND bu.date_scan > COALESCE(bu.date_enroll, '19000101'::date))";}
     pqxx::result r=txn.exec(query);
     txn.commit();
 
@@ -946,6 +946,80 @@ class UserCtrl : public HttpController<UserCtrl> {
                 resp->setStatusCode(k400BadRequest);
                 callback(resp);
                 return;
+            }
+
+            pqxx::connection c(databaseConnection);
+            if(!c.is_open()){
+                Value json;
+                json["status"]="error";
+                json["message"]="database error";
+                json["code"]=500;
+                auto resp=HttpResponse::newHttpJsonResponse(json);
+                resp->setStatusCode(k500InternalServerError);
+                callback(resp);
+                return;
+            }
+
+            if (scans.isArray()){
+                for(Value::ArrayIndex i=0; i<scans.size(); ++i){
+                    const Value& item = scans[i];
+                    int id_user=0;
+                    try{
+                        string id_user_str = item["id_user"].asString();
+                        if(id_user_str.empty()){
+                            Value json;
+                            json["status"]="error";
+                            json["message"]="incorrect user id";
+                            json["code"]=400;
+                            auto resp=HttpResponse::newHttpJsonResponse(json);
+                            resp->setStatusCode(k400BadRequest);
+                            callback(resp);
+                            return;
+                        }
+                        id_user = std::stoi(id_user_str);
+                    }
+                    catch (const exception& e) {
+                        Value result;
+                        result["status"] = "error";
+                        result["message"] = "invalid user id format: " + std::string(e.what());
+                        result["code"] = 400;
+                        auto resp = HttpResponse::newHttpJsonResponse(result);
+                        resp->setStatusCode(k400BadRequest);
+                        callback(resp);
+                        return;
+                    }
+
+                    int finger_id=item["finger_id"].asInt();
+                    int finger_print_id=item["finger_print_id"].asInt();
+                    int fp_retcode=item["fp_retcode"].asInt();
+                    int fp_score=item["fp_score"].asInt();
+                    string fp_template=item["fp_template"].asString();
+                    int fp_image_width=item["fp_image_width"].asInt();
+                    int fp_image_height=item["fp_image_height"].asInt();
+                    string fp_image_format=item["fp_image_format"].asString();
+                    string fp_image_data=item["fp_image_data"].asString();
+
+                    try{
+                        pqxx::work txn(c);
+                        std::string bioUpd=R"( INSERT INTO billing.dic.users_bio_upd (id_user, date_scan) VALUES ($1, now()) ON CONFLICT (id_user)  DO UPDATE SET date_scan = now() )";
+                        string bioInsert=R"( INSERT INTO billing.dic.users_bio (id_user, finger_id, finger_print_id, fp_retcode, fp_template, fp_image_width, fp_image_height, fp_image_format, fp_image_data) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9); )";
+
+                        txn.exec_params(bioUpd, id_user);
+                        txn.exec_params(bioInsert,id_user,finger_id,finger_print_id,fp_retcode,fp_template,fp_image_width,fp_image_height,fp_image_format,fp_image_data);
+                        
+                        txn.commit();
+                    }
+                    catch(const exception& e){
+                        Value result;
+                        result["status"] = "error";
+                        result["message"] = e.what();
+                        result["code"] = 500;
+                        auto resp = HttpResponse::newHttpJsonResponse(result);
+                        resp->setStatusCode(k500InternalServerError);
+                        callback(resp);
+                        return;
+                    }
+                }
             }
 
             Value result;
