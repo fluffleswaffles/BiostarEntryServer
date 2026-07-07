@@ -42,6 +42,9 @@
                                 <button class="btn btn-success btn-small" id="btnScanFinger" disabled>
                                     <img src="assets/icons/scan.png" alt="Сканировать" width="16" height="16" style="vertical-align:middle; margin-right:4px;"> Сканировать
                                 </button>
+                                <button class="btn btn-primary btn-small" id="btnSyncUsers" style="display:none;">
+                                    <img src="assets/icons/gear.png" alt="Синхронизировать" width="16" height="16" style="vertical-align:middle; margin-right:4px;"> Синхронизировать
+                                </button>
                                 <button class="btn btn-danger btn-small" id="btnDeleteUser" disabled>
                                     <img src="assets/icons/trash.png" alt="Удалить" width="16" height="16" style="vertical-align:middle; margin-right:4px;"> Удалить
                                 </button>
@@ -78,6 +81,29 @@
             </div>
         </div>
         <div class="toast" id="toast"></div>
+
+        <div class="modal-backdrop" id="fingerprintModal" hidden>
+            <div class="modal-card">
+                <button class="modal-close" id="scanModalClose" type="button" aria-label="Закрыть">×</button>
+                <div class="modal-image">
+                    <img id="scanModalIllustration" src="assets/icons/bioentryp2.png" alt="Сканирование отпечатка" width="240" height="240" onerror="this.onerror=null;this.src='assets/icons/bioentryp2.png';">
+                </div>
+                <div class="step-pill-row" id="scanProgressSteps">
+                    <div class="step-pill active">Сканирование</div>
+                    <div class="step-pill">Сохранение</div>
+                    <div class="step-pill">Синхронизация</div>
+                </div>
+                <h3 id="scanModalTitle">Сканирование отпечатка</h3>
+                <p id="scanModalMessage">Подготовьтесь к первому приложению пальца</p>
+                <div class="scan-modal-hint" id="scanModalHint">Задержите дыхание и приложите палец</div>
+                <div class="scan-modal-status" id="scanModalStatus"></div>
+                <div class="scan-result-summary" id="scanResultSummary" hidden></div>
+                <div class="modal-actions">
+                    <button class="btn btn-small" id="scanModalSecondaryBtn" type="button">Отмена</button>
+                    <button class="btn btn-success btn-small" id="scanModalPrimaryBtn" type="button">Начать</button>
+                </div>
+            </div>
+        </div>
 
         <script src="script.js"></script>
     </body>

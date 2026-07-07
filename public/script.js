@@ -5,6 +5,11 @@ const state = {
     selectedUserFingers: null,
     isLoading: false,
     deptMap: {}, // карта отделов { cpt: { id, title, ... } }
+    scanSteps: [],
+    scanStep: 0,
+    isScanning: false,
+    syncVisible: false,
+    pendingUserId: null
 };
 
 const $ = (sel) => document.querySelector(sel);
@@ -15,12 +20,25 @@ const userCardName = $('#userCardName');
 const userCardId = $('#userCardId');
 const fingerprintList = $('#fingerprintList');
 const btnScanFinger = $('#btnScanFinger');
+const btnSyncUsers = $('#btnSyncUsers');
 const btnDeleteUser = $('#btnDeleteUser');
 const btnDeleteUnused = $('#btnDeleteUnused');
 const btnPing = $('#btnPing');
 const statusDot = $('#statusDot');
 const statusText = $('#statusText');
 const toast = $('#toast');
+const scanModal = $('#fingerprintModal');
+const scanModalTitle = $('#scanModalTitle');
+const scanModalMessage = $('#scanModalMessage');
+const scanModalHint = $('#scanModalHint');
+const scanModalStatus = $('#scanModalStatus');
+const scanModalPrimaryBtn = $('#scanModalPrimaryBtn');
+const scanModalSecondaryBtn = $('#scanModalSecondaryBtn');
+const scanModalClose = $('#scanModalClose');
+const scanModalIllustration = $('#scanModalIllustration');
+const scanModalImageWrap = $('#scanModalImageWrap');
+const scanProgressSteps = $('#scanProgressSteps');
+const scanResultSummary = $('#scanResultSummary');
 
 $$('.tab-btn').forEach(btn => {
     btn.addEventListener('click', function() {
@@ -39,6 +57,15 @@ $$('.tab-btn').forEach(btn => {
 });
 
 let toastTimeout = null;
+
+function setModalVisible(visible) {
+    if (!scanModal) return;
+    scanModal.hidden = !visible;
+    document.body.classList.toggle('modal-open', visible);
+    if (!visible) {
+        resetScanModal();
+    }
+}
 
 function showToast(message, type = 'info') {
     toast.textContent = message;
@@ -273,6 +300,7 @@ function clearUserCard() {
     userCardId.textContent = 'ID: —';
     btnScanFinger.disabled = true;
     btnDeleteUser.disabled = true;
+    setSyncButtonVisible(false);
     fingerprintList.innerHTML = `
         <div class="empty-state">
             <p>Выберите пользователя, чтобы увидеть отпечатки</p>
@@ -372,20 +400,279 @@ btnDeleteUser.addEventListener('click', function() { //заглушка два
     showToast(`Удаление пользователя ${state.selectedUserId}`, 'info');
 });
 
-btnScanFinger.addEventListener('click', function() { //заглушка три
-    if (!state.selectedUserId) return;
-    showToast(`Сканирование отпечатка для пользователя ${state.selectedUserId}`, 'info');
+function setSyncButtonVisible(visible) {
+    state.syncVisible = visible;
+    btnSyncUsers.style.display = visible ? 'inline-flex' : 'none';
+}
+
+function resolveAssetUrl(assetPath) {
+    try {
+        return new URL(assetPath, window.location.href).href;
+    } catch (e) {
+        return assetPath;
+    }
+}
+
+function setScanModalIllustration(mode) {
+    if (!scanModalIllustration) return;
+
+    const assetPath = mode === 'scanning'
+        ? 'assets/icons/bioentryp2-greenblink.gif'
+        : 'assets/icons/bioentryp2.png';
+
+    scanModalIllustration.setAttribute('src', resolveAssetUrl(assetPath));
+    scanModalIllustration.setAttribute('loading', 'eager');
+}
+
+function renderScanProgress(stepCount) {
+    if (!scanProgressSteps) return;
+    const steps = [
+        { label: 'Сканирование', done: stepCount >= 1, active: stepCount === 0 },
+        { label: 'Сохранение', done: stepCount >= 2, active: stepCount === 1 },
+        { label: 'Синхронизация', done: stepCount >= 2, active: stepCount === 2 }
+    ];
+
+    scanProgressSteps.innerHTML = steps.map(step => {
+        const classes = ['step-pill'];
+        if (step.done) classes.push('done');
+        if (step.active) classes.push('active');
+        return `<div class="${classes.join(' ')}">${step.label}</div>`;
+    }).join('');
+}
+
+function renderScanSummary(scanResults) {
+    if (!scanResultSummary) return;
+    if (!Array.isArray(scanResults) || scanResults.length === 0) {
+        scanResultSummary.hidden = true;
+        scanResultSummary.innerHTML = '';
+        return;
+    }
+
+    const latest = scanResults[scanResults.length - 1];
+    const prints = Array.isArray(latest?.prints) ? latest.prints : [];
+    const rows = prints.map(print => {
+        const label = print?.finger_print_id === 2 ? 'Отпечаток 2' : 'Отпечаток 1';
+        const score = print?.fp_score ?? print?.score ?? '-';
+        const imageData = print?.fp_image_data ?? print?.image?.data ?? '';
+        const imageFormat = print?.fp_image_format ?? print?.image?.format ?? 'jpeg';
+        const imageMarkup = imageData
+            ? `<div class="scan-result-image"><img src="data:image/${imageFormat};base64,${imageData}" alt="${label}" /></div>`
+            : '';
+
+        return `
+            <div class="scan-result-item">
+                <span class="scan-result-label">${label}</span>
+                <span class="scan-result-score">score ${score}</span>
+            </div>
+            ${imageMarkup}
+        `;
+    }).join('');
+
+    scanResultSummary.hidden = false;
+    scanResultSummary.innerHTML = `<div class="scan-result-title">Результат скана</div><div class="scan-result-images">${rows}</div>`;
+}
+
+function buildScanPayloads(scanResults) {
+    return (Array.isArray(scanResults) ? scanResults : []).flatMap(step => {
+        const prints = Array.isArray(step?.prints) ? step.prints : [];
+        return prints.map(print => ({
+            id_user: step?.id_user ?? state.pendingUserId,
+            finger_id: step?.finger_id ?? 1,
+            finger_print_id: print?.finger_print_id ?? 1,
+            fp_retcode: print?.fp_retcode ?? 1,
+            fp_score: print?.fp_score ?? print?.score ?? 0,
+            fp_template: print?.fp_template ?? print?.template ?? '',
+            fp_image_width: print?.fp_image_width ?? print?.image?.width ?? 0,
+            fp_image_height: print?.fp_image_height ?? print?.image?.height ?? 0,
+            fp_image_format: print?.fp_image_format ?? print?.image?.format ?? 'jpg',
+            fp_image_data: print?.fp_image_data ?? print?.image?.data ?? ''
+        }));
+    });
+}
+
+function resetScanModal() {
+    state.scanSteps = [];
+    state.scanStep = 0;
+    state.isScanning = false;
+    state.pendingUserId = null;
+    setSyncButtonVisible(false);
+    if (scanModalStatus) scanModalStatus.textContent = '';
+    if (scanModalPrimaryBtn) {
+        scanModalPrimaryBtn.disabled = false;
+        scanModalPrimaryBtn.textContent = 'Начать';
+    }
+    if (scanModalSecondaryBtn) scanModalSecondaryBtn.textContent = 'Отмена';
+    if (scanModalTitle) scanModalTitle.textContent = 'Сканирование отпечатка';
+    if (scanModalMessage) scanModalMessage.textContent = 'Подготовьтесь к первому приложению пальца';
+    if (scanModalHint) scanModalHint.textContent = 'Задержите дыхание и приложите палец';
+    setScanModalIllustration('idle');
+    renderScanProgress(0);
+    renderScanSummary([]);
+}
+
+function openScanModal(userId) {
+    if (!userId || !scanModal) return;
+    state.selectedUserId = userId;
+    resetScanModal();
+    scanModal.dataset.userId = String(userId);
+    setModalVisible(true);
+}
+
+function closeScanModal() {
+    if (!scanModal) return;
+    scanModal.dataset.userId = '';
+    setModalVisible(false);
+}
+
+async function runScanStep() {
+    const userId = Number(scanModal.dataset.userId || state.selectedUserId);
+    if (!userId || state.isScanning) return;
+
+    state.isScanning = true;
+    state.pendingUserId = userId;
+    scanModalPrimaryBtn.disabled = true;
+    scanModalSecondaryBtn.disabled = true;
+    scanModalStatus.textContent = 'Сканирование';
+    setScanModalIllustration('scanning');
+
+    try {
+        scanModalMessage.textContent = 'Приложите палец к сенсору';
+        scanModalHint.textContent = 'Следуйте подсказкам и держите палец ровно';
+
+        const resp = await fetch(API_BASE + '/enroll/scanNewUser?id=' + userId, { method: 'POST' });
+        if (!resp.ok) {
+            const errorBody = await resp.json().catch(() => ({}));
+            throw new Error(errorBody.message || errorBody.error || 'Ошибка сканирования');
+        }
+
+        const data = await resp.json();
+        if (data.status !== 'success') {
+            throw new Error(data.message || 'Ошибка сканирования');
+        }
+
+        state.scanSteps = [data];
+        state.scanStep = 1;
+        setScanModalIllustration('idle');
+        renderScanProgress(1);
+        renderScanSummary(state.scanSteps);
+        setSyncButtonVisible(true);
+        scanModalStatus.textContent = 'Сканирование завершено';
+        scanModalMessage.textContent = 'Оба отпечатка получены. Их можно сохранить и синхронизировать';
+        scanModalHint.textContent = 'После этого нажмите кнопку синхронизации, чтобы сохранить данные и отправить их на устройство';
+        scanModalPrimaryBtn.textContent = 'Готово';
+        scanModalPrimaryBtn.disabled = false;
+        scanModalSecondaryBtn.disabled = false;
+        showToast('Сканирование завершено', 'success');
+        await loadUserFingers(userId);
+    } catch (e) {
+        console.error('runScanStep error:', e);
+        setScanModalIllustration('idle');
+        scanModalStatus.textContent = e.message;
+        scanModalMessage.textContent = 'Не удалось завершить сканирование.';
+        scanModalHint.textContent = 'Попробуйте ещё раз, задержав дыхание и правильно приложив палец';
+        scanModalPrimaryBtn.textContent = 'Повторить';
+        scanModalPrimaryBtn.disabled = false;
+        scanModalSecondaryBtn.disabled = false;
+        showToast('Ошибка сканирования: ' + e.message, 'error');
+    } finally {
+        state.isScanning = false;
+    }
+}
+
+if (btnScanFinger) {
+    btnScanFinger.addEventListener('click', function() {
+        if (!state.selectedUserId) return;
+        openScanModal(state.selectedUserId);
+    });
+}
+
+if (scanModal) {
+    scanModal.addEventListener('click', function(event) {
+        if (event.target === scanModal) {
+            closeScanModal();
+        }
+    });
+}
+
+document.addEventListener('keydown', function(event) {
+    if (event.key === 'Escape' && scanModal && !scanModal.hidden) {
+        closeScanModal();
+    }
 });
 
-btnDeleteUnused.addEventListener('click', function() { //заглушка четыре
+if (scanModalPrimaryBtn) {
+    scanModalPrimaryBtn.addEventListener('click', function() {
+        if (scanModal && scanModal.hidden) return;
+        if (scanModalPrimaryBtn.textContent === 'Готово') {
+            closeScanModal();
+            return;
+        }
+        runScanStep();
+    });
+}
+
+if (scanModalSecondaryBtn) {
+    scanModalSecondaryBtn.addEventListener('click', function() {
+        if (scanModal && scanModal.hidden) return;
+        closeScanModal();
+    });
+}
+
+if (scanModalClose) {
+    scanModalClose.addEventListener('click', closeScanModal);
+}
+
+if (btnSyncUsers) {
+    btnSyncUsers.addEventListener('click', async function() {
+        const userId = Number(scanModal.dataset.userId || state.selectedUserId);
+        if (!userId || state.scanSteps.length === 0) {
+            showToast('Сначала выполните два скана', 'info');
+            return;
+        }
+        try {
+            const saveResp = await fetch(API_BASE + '/enroll/scanToDb', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    userId,
+                    scans: buildScanPayloads(state.scanSteps)
+                })
+            });
+            if (!saveResp.ok) {
+                const errorBody = await saveResp.json().catch(() => ({}));
+                throw new Error(errorBody.message || errorBody.error || 'Ошибка сохранения данных');
+            }
+
+            const resp = await fetch(API_BASE + '/enroll/sync?all=false', { method: 'POST' });
+            if (!resp.ok) {
+                const errorBody = await resp.json().catch(() => ({}));
+                throw new Error(errorBody.message || errorBody.error || 'Ошибка синхронизации');
+            }
+
+            state.scanSteps = [];
+            setSyncButtonVisible(false);
+            showToast('Сохранение и синхронизация запущены', 'success');
+            await loadAllUsers();
+        } catch (e) {
+            console.error('syncUsers error:', e);
+            showToast('Ошибка синхронизации: ' + e.message, 'error');
+        }
+    });
+}
+
+if (btnDeleteUnused) {
+    btnDeleteUnused.addEventListener('click', function() { //заглушка четыре
     if (!confirm('Удалить всех неиспользуемых пользователей с устройства?')) return;
     showToast(`Удаление неиспользуемых пользователей`, 'info');
 });
+}
 
-btnPing.addEventListener('click', async function() {
+if (btnPing) {
+    btnPing.addEventListener('click', async function() {
     const ok = await checkPing();
     showToast(ok ? 'Сервер онлайн' : 'Сервер оффлайн', ok ? 'success' : 'error');
 });
+}
 
 async function init() {
     await checkPing();

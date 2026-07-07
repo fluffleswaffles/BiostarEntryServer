@@ -14,6 +14,9 @@
 #include <string>
 #include <memory>
 #include <algorithm>
+#include <csetjmp>
+#include <jpeglib.h>
+#include <jerror.h>
 
 using namespace std;
 using namespace std::chrono_literals;
@@ -132,6 +135,59 @@ char* fingerprintToBase64(const uint8_t* imageData, uint32_t imageSize){
     
     base64_str[output_len] = '\0';
     return base64_str;
+}
+
+struct JpegErrorManager{
+    struct jpeg_error_mgr pub;
+    jmp_buf setjmpBuffer;
+};
+
+void jpegErrorExit(j_common_ptr cinfo){
+    JpegErrorManager* err=reinterpret_cast<JpegErrorManager*>(cinfo->err);
+    longjmp(err->setjmpBuffer, 1);
+}
+
+char* grayscaleToJpegBase64(const uint8_t* pixels, uint32_t width, uint32_t height, int quality=85){
+    if(!pixels||width==0||height==0){return NULL;}
+
+    struct jpeg_compress_struct cinfo;
+    JpegErrorManager jerr;
+    cinfo.err=jpeg_std_error(&jerr.pub);
+    jerr.pub.error_exit=jpegErrorExit;
+
+    unsigned char* jpegBuffer=NULL;
+    unsigned long jpegSize=0;
+
+    if(setjmp(jerr.setjmpBuffer)){
+        jpeg_destroy_compress(&cinfo);
+        if(jpegBuffer){free(jpegBuffer);}
+        return NULL;
+    }
+
+    jpeg_create_compress(&cinfo);
+    jpeg_mem_dest(&cinfo,&jpegBuffer,&jpegSize);
+
+    cinfo.image_width=width;
+    cinfo.image_height=height;
+    cinfo.input_components=1;
+    cinfo.in_color_space=JCS_GRAYSCALE;
+    jpeg_set_defaults(&cinfo);
+    jpeg_set_quality(&cinfo,quality,TRUE);
+
+    jpeg_start_compress(&cinfo,TRUE);
+
+    JSAMPROW rowPointer[1];
+    while(cinfo.next_scanline<cinfo.image_height){
+        rowPointer[0]=const_cast<JSAMPROW>(pixels+cinfo.next_scanline*width);
+        jpeg_write_scanlines(&cinfo,rowPointer,1);
+    }
+
+    jpeg_finish_compress(&cinfo);
+    jpeg_destroy_compress(&cinfo);
+
+    char* result=fingerprintToBase64(jpegBuffer,jpegSize);
+    free(jpegBuffer);
+    return result;
 }
 
 bool getUserFP(int userId,vector<UserFingerprint>& fingerprints){
@@ -382,6 +438,7 @@ class UserCtrl : public HttpController<UserCtrl> {
             ADD_METHOD_TO(UserCtrl::deleteUnusedUsers,"/enroll/deleteUnused",Delete); //tested, works perfectly
             ADD_METHOD_TO(UserCtrl::deleteUser,"/enroll/deleteUser",Delete);
             ADD_METHOD_TO(UserCtrl::scanNewUser,"/enroll/scanNewUser",Post);
+            ADD_METHOD_TO(UserCtrl::scanToDb,"/enroll/scanToDb",Post);
             ADD_METHOD_TO(UserCtrl::getAllUsers,"/enroll/getAllUsers",Get);
             ADD_METHOD_TO(UserCtrl::loadFP,"/enroll/loadFP",Get);
         METHOD_LIST_END
@@ -654,8 +711,7 @@ class UserCtrl : public HttpController<UserCtrl> {
 
         void scanNewUser(const HttpRequestPtr &req, function<void(const HttpResponsePtr &)> &&callback){
             auto idParam = req->getParameter("id");
-            auto fingerParam = req->getParameter("fingerId");
-            if(idParam.empty()||fingerParam.empty()){
+            if(idParam.empty()){
                 Value json;
                 json["error"] = "missing id";
                 json["code"] = 400;
@@ -670,21 +726,34 @@ class UserCtrl : public HttpController<UserCtrl> {
 
             BS2Fingerprint finger={0};
             uint32_t outQuality=0;
-            uint32_t templateIndex=0;
-            unsigned long parsedId=stoul(idParam);
-            templateIndex=static_cast<uint32_t>(parsedId);
-            uint32_t quality=80;
+            uint32_t quality=50;
             uint8_t templateFormat=0;
 
-            int scanFinger=BS2_ScanFingerprintEx(context,deviceId,&finger,templateIndex,quality,templateFormat,&outQuality,OnReadyToScanCallback);
-            if(scanFinger!=BS_SDK_SUCCESS){
+            int scanFinger=BS_SDK_SUCCESS;
+            for(uint32_t templateIndex=0; templateIndex<BS2_TEMPLATE_PER_FINGER; templateIndex++){
+                scanFinger=BS2_ScanFingerprintEx(context,deviceId,&finger,templateIndex,quality,templateFormat,&outQuality,OnReadyToScanCallback);
+                if(scanFinger!=BS_SDK_SUCCESS){
+                    Value json;
+                    json["error"] = "error while scanning finger";
+                    json["code"] = 500;
+                    bioStarSemaphore.release();
+                    deviceUsedSemaphore.release();
+                    auto resp = HttpResponse::newHttpJsonResponse(json);
+                    resp->setStatusCode(k500InternalServerError);
+                    callback(resp);
+                    return;
+                }
+            }
+            int verifyFinger=BS2_VerifyFingerprint(context,deviceId,&finger);
+            if(verifyFinger!=BS_SDK_SUCCESS){
+                printf("verify failed: %d\n", verifyFinger);
                 Value json;
-                json["error"] = "error while scanning finger";
-                json["code"] = 500;
+                json["error"] = "the two scans don't look like the same finger, please scan again";
+                json["code"] = 400;
                 bioStarSemaphore.release();
                 deviceUsedSemaphore.release();
                 auto resp = HttpResponse::newHttpJsonResponse(json);
-                resp->setStatusCode(k500InternalServerError);
+                resp->setStatusCode(k400BadRequest);
                 callback(resp);
                 return;
             }
@@ -711,25 +780,36 @@ class UserCtrl : public HttpController<UserCtrl> {
                 return;
             }
 
-            uint32_t imageSize=imageWidth*imageHeight;
-            char* base64String=fingerprintToBase64(imageObj, imageSize);
-            if(base64String){
-                printf("got an image!! first 100 chars: %.100s...\n", base64String);
-                printf("size: %zu bytes\n", strlen(base64String));
+            char* base64String=grayscaleToJpegBase64(imageObj, imageWidth, imageHeight);
+            if(!base64String){
+                Value json;
+                json["error"] = "error encoding fingerprint image to jpeg";
+                json["code"] = 500;
+                bioStarSemaphore.release();
+                deviceUsedSemaphore.release();
+                auto resp = HttpResponse::newHttpJsonResponse(json);
+                resp->setStatusCode(k500InternalServerError);
+                callback(resp);
+                return;
             }
+            printf("got an image!! jpeg size: %zu bytes (base64)\n", strlen(base64String));
 
             bioStarSemaphore.release();
             deviceUsedSemaphore.release();
 
-            uint8_t* template1=finger.data[0];
-            uint8_t* template2=finger.data[1];
-
-            vector<uint8_t> bothTemplates;
-            bothTemplates.reserve(BS2_TEMPLATE_PER_FINGER * BS2_FINGER_TEMPLATE_SIZE);
-            bothTemplates.insert(bothTemplates.end(), finger.data[0], finger.data[0] + BS2_FINGER_TEMPLATE_SIZE);
-            bothTemplates.insert(bothTemplates.end(), finger.data[1], finger.data[1] + BS2_FINGER_TEMPLATE_SIZE);
-
-            string bothBase64=fingerprintToBase64(bothTemplates.data(), bothTemplates.size());
+            char* template1Base64=fingerprintToBase64(finger.data[0], BS2_FINGER_TEMPLATE_SIZE);
+            char* template2Base64=fingerprintToBase64(finger.data[1], BS2_FINGER_TEMPLATE_SIZE);
+            if(!template1Base64||!template2Base64){
+                Value json;
+                json["error"] = "error encoding fingerprint templates";
+                json["code"] = 500;
+                if(template1Base64){free(template1Base64);}
+                if(template2Base64){free(template2Base64);}
+                auto resp = HttpResponse::newHttpJsonResponse(json);
+                resp->setStatusCode(k500InternalServerError);
+                callback(resp);
+                return;
+            }
 
             pqxx::connection c(databaseConnection);
             if(!c.is_open()){
@@ -740,6 +820,9 @@ class UserCtrl : public HttpController<UserCtrl> {
                 auto resp=HttpResponse::newHttpJsonResponse(json);
                 resp->setStatusCode(k500InternalServerError);
                 callback(resp);
+                free(base64String);
+                free(template1Base64);
+                free(template2Base64);
                 return;
             }
 
@@ -748,9 +831,7 @@ class UserCtrl : public HttpController<UserCtrl> {
                 pqxx::work txn(c);
                 string query = "SELECT COALESCE(MAX(finger_id), 0) as max_finger_id FROM billing.dic.users_bio WHERE id_user=" + idParam;
                 pqxx::result result = txn.exec(query);
-                if(!result.empty()) {
-                    maxFingerId = result[0][0].as<int>(0);
-                }
+                if(!result.empty()) {maxFingerId = result[0][0].as<int>(0);}
                 txn.commit();
             }
             catch(const std::exception& e){
@@ -761,16 +842,21 @@ class UserCtrl : public HttpController<UserCtrl> {
                 auto resp=HttpResponse::newHttpJsonResponse(json);
                 resp->setStatusCode(k500InternalServerError);
                 callback(resp);
+                free(base64String);
+                free(template1Base64);
+                free(template2Base64);
                 return;
             }
 
             int newFingerId=maxFingerId+1;
-            int currentFpCount=0;
+
+            //in case there is a race condition
+            int existingCount = 0;
             try{
                 pqxx::work txn(c);
                 string query="SELECT COUNT(*) FROM billing.dic.users_bio WHERE id_user=" + idParam + " AND finger_id=" + to_string(newFingerId);
                 pqxx::result result=txn.exec(query);
-                if(!result.empty()){currentFpCount=result[0][0].as<int>(0);}
+                if(!result.empty()){existingCount=result[0][0].as<int>(0);}
                 txn.commit();
             }
             catch(const std::exception& e){
@@ -781,37 +867,97 @@ class UserCtrl : public HttpController<UserCtrl> {
                 auto resp=HttpResponse::newHttpJsonResponse(json);
                 resp->setStatusCode(k500InternalServerError);
                 callback(resp);
+                free(base64String);
+                free(template1Base64);
+                free(template2Base64);
                 return;
             }
 
-            if(currentFpCount>=2){
+            printf("finished working with db\n");
+            if(existingCount>0){
                 Value json;
                 json["status"] = "error";
-                json["message"] = "this finger already has two templates";
+                json["message"] = "finger_id collision, please try again";
                 json["code"] = 400;
                 auto resp = HttpResponse::newHttpJsonResponse(json);
                 resp->setStatusCode(k400BadRequest);
                 callback(resp);
+                free(base64String);
+                free(template1Base64);
+                free(template2Base64);
                 return;
             }
 
-            int newFpId = currentFpCount + 1;
+            auto buildPrint = [&](int fingerPrintId, const char* templateBase64) -> Value{
+                Value print = objectValue;
+                print["id_user"] = idParam;
+                print["finger_id"] = newFingerId;
+                print["finger_print_id"] = fingerPrintId;
+                print["fp_retcode"] = 1; //idk what this is
+                print["fp_score"] = outQuality;
+                print["fp_template"] = templateBase64;
+                print["fp_image_width"] = imageWidth;
+                print["fp_image_height"] = imageHeight;
+                print["fp_image_format"] = "jpg";
+                print["fp_image_data"] = base64String;
+                return print;
+            };
+
+            Value prints = arrayValue;
+            prints.append(buildPrint(1, template1Base64));
+            prints.append(buildPrint(2, template2Base64));
 
             Value json;
             json["status"]="success";
             json["code"]=200;
             json["id_user"]=idParam;
-            json["finger_id"] = newFingerId;
-            json["finger_print_id"] = newFpId;
-            json["fp_retcode"]=1; //idk what this is
-            json["fp_score"]=outQuality;
-            json["fp_template"]=bothBase64; //GREATLY unsure so check twice
-            json["fp_image_width"]=imageWidth;
-            json["fp_image_height"]=imageHeight;
-            json["fp_image_format"]="raw"; //unsure...
-            json["fp_image_data"]=base64String;
+            json["finger_id"]=newFingerId;
+            json["prints"]=prints;
 
-            free(base64String); //dont forget pls
+            auto resp=HttpResponse::newHttpJsonResponse(json);
+            resp->setStatusCode(k200OK);
+            callback(resp);
+            free(base64String);
+            free(template1Base64);
+            free(template2Base64);
+            return;
+        }
+
+        void scanToDb(const HttpRequestPtr &req, function<void(const HttpResponsePtr &)> &&callback){
+            auto json = req->getJsonObject();
+            if(!json){
+                Value result;
+                result["status"] = "error";
+                result["message"] = "invalid json body";
+                result["code"] = 400;
+                auto resp = HttpResponse::newHttpJsonResponse(result);
+                resp->setStatusCode(k400BadRequest);
+                callback(resp);
+                return;
+            }
+
+            const Json::Value& scans = (*json)["scans"];
+            if(!scans.isArray() || scans.size() == 0){
+                Value result;
+                result["status"] = "error";
+                result["message"] = "scans array is required";
+                result["code"] = 400;
+                auto resp = HttpResponse::newHttpJsonResponse(result);
+                resp->setStatusCode(k400BadRequest);
+                callback(resp);
+                return;
+            }
+
+            Value result;
+            result["status"] = "success";
+            result["message"] = "scans accepted";
+            result["code"] = 200;
+            result["userId"] = (*json)["userId"].asInt();
+            result["savedScans"] = scans.size();
+
+            auto resp = HttpResponse::newHttpJsonResponse(result);
+            resp->setStatusCode(k200OK);
+            callback(resp);
         }
 
         void getAllUsers(const HttpRequestPtr &req, function<void(const HttpResponsePtr &)> &&callback){
@@ -858,7 +1004,6 @@ class UserCtrl : public HttpController<UserCtrl> {
                 callback(resp);
             }
             catch(const std::exception& e){
-                bioStarSemaphore.release();
                 Value json;
                 json["status"] = "error";
                 json["message"] = e.what();
@@ -872,7 +1017,6 @@ class UserCtrl : public HttpController<UserCtrl> {
         void loadFP(const HttpRequestPtr &req, function<void(const HttpResponsePtr &)> &&callback){
             auto idParam = req->getParameter("id");
             if(idParam.empty()){
-                bioStarSemaphore.release();
                 Value json;
                 json["error"] = "missing id";
                 json["code"] = 400;
@@ -942,7 +1086,6 @@ class UserCtrl : public HttpController<UserCtrl> {
                 callback(resp);
             }
             catch(const std::exception& e){
-                bioStarSemaphore.release();
                 Value json;
                 json["status"] = "error";
                 json["message"] = e.what();
@@ -954,78 +1097,95 @@ class UserCtrl : public HttpController<UserCtrl> {
         }
 };
 
+//using raii bc old device semaphore breaks
+struct SemaphoreTryGuard {
+    std::binary_semaphore& sem;
+    bool owns;
+    explicit SemaphoreTryGuard(std::binary_semaphore& s) : sem(s), owns(s.try_acquire()) {}
+    ~SemaphoreTryGuard(){ if(owns){ sem.release(); } }
+    explicit operator bool() const { return owns; }
+    SemaphoreTryGuard(const SemaphoreTryGuard&) = delete;
+    SemaphoreTryGuard& operator=(const SemaphoreTryGuard&) = delete;
+};
+
 Task<> fetchBioStarData(){
     auto loop = app().getLoop();
-    if(deviceUsedSemaphore.try_acquire()){
-        while(true){
-            try{
-                uint32_t maxId=0;
-                uint32_t defaultPageSize=1024; //this is about week's worth of logs
-                BS2Event* outEventLogObjs;
-                uint32_t numLog;
-                
-                std::time_t raw_time = std::time(nullptr);
-                char buffer[80];
-                strftime(buffer, sizeof(buffer), "%Y-%m-%d %H:%M:%S", std::localtime(&raw_time));
-                printf("fetching data! timestamp: %s\n",buffer);
-
-                pqxx::connection c(databaseConnection);
-                if(!c.is_open()){printf("db connection failed\n");co_return;}
-                c.prepare("insert_attendance","INSERT INTO billing.busact.attendance (device_id, id, user_id, event_time, code) VALUES ($1, $2, $3, $4, $5)");
-
+    while(true){
+        {
+            SemaphoreTryGuard deviceGuard(deviceUsedSemaphore);
+            if(deviceGuard){
                 try{
-                    pqxx::work txn(c);
-                    string query = R"(SELECT coalesce(max(id), 0) as max_id FROM billing.busact.attendance)";
-                    pqxx::result result = txn.exec(query);
-                    txn.commit();
-                    if(result.empty()){printf("possible db error detected!!\n");} 
-                    else{maxId = result[0][0].as<uint32_t>(0);}
-                } 
-                catch (const std::exception& e){printf("database error: %s\n", e.what());}
+                    uint32_t maxId=0;
+                    uint32_t defaultPageSize=1024; //this is about week's worth of logs
+                    BS2Event* outEventLogObjs;
+                    uint32_t numLog;
 
-                bioStarSemaphore.acquire();
-                try{
-                    int getLog=BS2_GetLog(context, deviceId, maxId, defaultPageSize, &outEventLogObjs, &numLog);
-                    if(getLog==BS_SDK_SUCCESS){
-                        if(numLog>0&&outEventLogObjs!=nullptr){
-                            printf("starting db transaction to insert %u entries\n", numLog);
-                            pqxx::work txn(c); 
-                            uint32_t inserted = 0;
-                            for(uint32_t i=0;i<numLog;i++){
-                                BS2Event eventLog=outEventLogObjs[i];
-                                int64_t parsedUserId = 0;
-                                string userIdStr(eventLog.userID); 
-                                if (!userIdStr.empty()){try{parsedUserId=stoll(userIdStr);}catch(...){parsedUserId=0;}}
-                                time_t log_raw_time = static_cast<time_t>(eventLog.dateTime); 
-                                char log_time_str[80];
-                                strftime(log_time_str, sizeof(log_time_str), "%Y-%m-%d %H:%M:%S", std::localtime(&log_raw_time));
+                    std::time_t raw_time = std::time(nullptr);
+                    char buffer[80];
+                    strftime(buffer, sizeof(buffer), "%Y-%m-%d %H:%M:%S", std::localtime(&raw_time));
+                    printf("fetching data! timestamp: %s\n",buffer);
 
-                                txn.exec_prepared("insert_attendance",deviceId,eventLog.id,parsedUserId,log_time_str,eventLog.code);
-                                inserted++;
-                            }
-                            txn.commit(); 
-                            printf("inserted and committed %u entries successfully!\n", inserted);
-                            BS2_ReleaseObject(outEventLogObjs); 
-                        }
-                        bioStarSemaphore.release();
+                    pqxx::connection c(databaseConnection);
+                    if(!c.is_open()){
+                        printf("db connection failed\n");
                     }
                     else{
-                        printf("fetching error occured!\n");
-                        bioStarSemaphore.release();
-                        co_await sleepCoro(loop, 60s);
-                        continue;
+                        c.prepare("insert_attendance","INSERT INTO billing.busact.attendance (device_id, id, user_id, event_time, code) VALUES ($1, $2, $3, $4, $5)");
+
+                        try{
+                            pqxx::work txn(c);
+                            string query = R"(SELECT coalesce(max(id), 0) as max_id FROM billing.busact.attendance)";
+                            pqxx::result result = txn.exec(query);
+                            txn.commit();
+                            if(result.empty()){printf("possible db error detected!!\n");}
+                            else{maxId = result[0][0].as<uint32_t>(0);}
+                        }
+                        catch (const std::exception& e){printf("database error: %s\n", e.what());}
+
+                        bioStarSemaphore.acquire();
+                        try{
+                            int getLog=BS2_GetLog(context, deviceId, maxId, defaultPageSize, &outEventLogObjs, &numLog);
+                            if(getLog==BS_SDK_SUCCESS){
+                                if(numLog>0&&outEventLogObjs!=nullptr){
+                                    printf("starting db transaction to insert %u entries\n", numLog);
+                                    pqxx::work txn(c);
+                                    uint32_t inserted = 0;
+                                    for(uint32_t i=0;i<numLog;i++){
+                                        BS2Event eventLog=outEventLogObjs[i];
+                                        int64_t parsedUserId = 0;
+                                        string userIdStr(eventLog.userID);
+                                        if (!userIdStr.empty()){try{parsedUserId=stoll(userIdStr);}catch(...){parsedUserId=0;}}
+                                        time_t log_raw_time = static_cast<time_t>(eventLog.dateTime);
+                                        char log_time_str[80];
+                                        strftime(log_time_str, sizeof(log_time_str), "%Y-%m-%d %H:%M:%S", std::localtime(&log_raw_time));
+
+                                        txn.exec_prepared("insert_attendance",deviceId,eventLog.id,parsedUserId,log_time_str,eventLog.code);
+                                        inserted++;
+                                    }
+                                    txn.commit();
+                                    printf("inserted and committed %u entries successfully!\n", inserted);
+                                    BS2_ReleaseObject(outEventLogObjs);
+                                }
+                                bioStarSemaphore.release();
+                            }
+                            else{
+                                printf("fetching error occured!\n");
+                                bioStarSemaphore.release();
+                            }
+                        }
+                        catch(...){bioStarSemaphore.release(); throw;}
                     }
                 }
-                catch(...){bioStarSemaphore.release(); throw;}
+                catch(const std::exception& e){
+                    printf("[ERROR] ran into an exception!!!\n%s",e.what());
+                }
+                // deviceGuard releases deviceUsedSemaphore here, at end of scope,
+                // no matter which path above was taken.
             }
-            catch(const std::exception& e){
-                printf("[ERROR] ran into an exception!!!\n%s",e.what());
+            else{
+                printf("device is being used, skipping\n");
             }
-            co_await sleepCoro(loop, 60s);
         }
-    }
-    else{
-        printf("device is being used, skipping\n");
         co_await sleepCoro(loop, 60s);
     }
     co_return;
