@@ -105,6 +105,35 @@ vector<unsigned char> base64_decode(const string& in){
     return out;
 }
 
+char* fingerprintToBase64(const uint8_t* imageData, uint32_t imageSize){
+    static const char base64_table[]="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    if(!imageData||imageSize == 0){return NULL;}
+    size_t output_len=4*((imageSize + 2)/3);
+    char* base64_str=(char*)malloc(output_len + 1);
+    if(!base64_str){return NULL;}
+    
+    size_t i = 0, j = 0;
+    uint32_t octet_a, octet_b, octet_c;
+    uint32_t triple;
+    
+    while(i < imageSize){
+        octet_a=i<imageSize?imageData[i++]:0;
+        octet_b=i<imageSize?imageData[i++]:0;
+        octet_c=i<imageSize?imageData[i++]:0;
+        triple=(octet_a<<16)|(octet_b<<8)|octet_c;
+        base64_str[j++]=base64_table[(triple>>18) & 0x3F];
+        base64_str[j++]=base64_table[(triple>>12) & 0x3F];
+        base64_str[j++]=base64_table[(triple>>6) & 0x3F];
+        base64_str[j++]=base64_table[triple&0x3F];
+    }
+
+    size_t padding=(3-(imageSize % 3))%3;
+    for(size_t p=0; p<padding; p++){base64_str[output_len-1-p]='=';}
+    
+    base64_str[output_len] = '\0';
+    return base64_str;
+}
+
 bool getUserFP(int userId,vector<UserFingerprint>& fingerprints){
     pqxx::connection c(databaseConnection);
     if(!c.is_open()){
@@ -297,6 +326,52 @@ vector<UserUploadResult> UploadUsers(vector<User> bioUsers){
         if(userBlob[0].faceObjs!=nullptr){delete[] userBlob[0].faceObjs;}
     }
     return uur;
+}
+
+void readyToScanAction(void* context, uint32_t deviceId){
+    BS2Action action={0};
+
+    action.deviceID=deviceId;
+    action.type=11;
+    action.stopFlag=0;
+    action.delay=0;
+
+    action.led.count=1;
+
+    action.led.signal[0].color=3;
+    action.led.signal[0].duration=200;
+    action.led.signal[0].delay=200;
+
+    action.led.signal[1].color=3;
+    action.led.signal[1].duration=200;
+    action.led.signal[1].delay=200;
+
+    action.led.signal[2].color=3;
+    action.led.signal[2].duration=200;
+    action.led.signal[2].delay=0;
+    
+    int result=BS2_RunAction(context, deviceId, &action);
+    if(result!=BS_SDK_SUCCESS){printf("failed to run LED action: %d\n", result);}
+
+    BS2Action buzzerAction = {0};
+    buzzerAction.deviceID = deviceId;
+    buzzerAction.type = 10;
+    buzzerAction.stopFlag = 0;
+    buzzerAction.delay = 0;
+
+    buzzerAction.buzzer.count=1;
+    buzzerAction.buzzer.signal[0].tone=2;
+    buzzerAction.buzzer.signal[0].duration=200;
+    buzzerAction.buzzer.signal[0].delay=0;
+    buzzerAction.buzzer.signal[0].fadeout=0;
+    
+    result=BS2_RunAction(context, deviceId, &buzzerAction);
+    if(result != BS_SDK_SUCCESS){printf("failed to run buzzer action: %d\n", result);}
+}
+
+static void OnReadyToScanCallback(BS2_DEVICE_ID deviceId, uint32_t sequence){
+    printf("device is being set into scanning mode\n");
+    readyToScanAction(context,deviceId);
 }
 
 class UserCtrl : public HttpController<UserCtrl> {
@@ -578,7 +653,165 @@ class UserCtrl : public HttpController<UserCtrl> {
         }
 
         void scanNewUser(const HttpRequestPtr &req, function<void(const HttpResponsePtr &)> &&callback){
-            //
+            auto idParam = req->getParameter("id");
+            auto fingerParam = req->getParameter("fingerId");
+            if(idParam.empty()||fingerParam.empty()){
+                Value json;
+                json["error"] = "missing id";
+                json["code"] = 400;
+                auto resp = HttpResponse::newHttpJsonResponse(json);
+                resp->setStatusCode(k400BadRequest);
+                callback(resp);
+                return;
+            }
+
+            bioStarSemaphore.acquire();
+            deviceUsedSemaphore.acquire();
+
+            BS2Fingerprint finger={0};
+            uint32_t outQuality=0;
+            uint32_t templateIndex=0;
+            unsigned long parsedId=stoul(idParam);
+            templateIndex=static_cast<uint32_t>(parsedId);
+            uint32_t quality=80;
+            uint8_t templateFormat=0;
+
+            int scanFinger=BS2_ScanFingerprintEx(context,deviceId,&finger,templateIndex,quality,templateFormat,&outQuality,OnReadyToScanCallback);
+            if(scanFinger!=BS_SDK_SUCCESS){
+                Value json;
+                json["error"] = "error while scanning finger";
+                json["code"] = 500;
+                bioStarSemaphore.release();
+                deviceUsedSemaphore.release();
+                auto resp = HttpResponse::newHttpJsonResponse(json);
+                resp->setStatusCode(k500InternalServerError);
+                callback(resp);
+                return;
+            }
+
+            uint8_t* imageObj=NULL;
+            /*
+            NOTE TO SELF
+            sdk says it should be IN, but it's actually OUT. if it breaks (once again)
+            then change values to 288 and 320
+            */
+            uint32_t imageWidth=0; 
+            uint32_t imageHeight=0;
+
+            int getImage=BS2_GetLastFingerprintImage(context,deviceId,&imageObj,&imageWidth,&imageHeight);
+            if(getImage!=BS_SDK_SUCCESS||imageObj==NULL){
+                Value json;
+                json["error"] = "error generating image";
+                json["code"] = 500;
+                bioStarSemaphore.release();
+                deviceUsedSemaphore.release();
+                auto resp = HttpResponse::newHttpJsonResponse(json);
+                resp->setStatusCode(k500InternalServerError);
+                callback(resp);
+                return;
+            }
+
+            uint32_t imageSize=imageWidth*imageHeight;
+            char* base64String=fingerprintToBase64(imageObj, imageSize);
+            if(base64String){
+                printf("got an image!! first 100 chars: %.100s...\n", base64String);
+                printf("size: %zu bytes\n", strlen(base64String));
+            }
+
+            bioStarSemaphore.release();
+            deviceUsedSemaphore.release();
+
+            uint8_t* template1=finger.data[0];
+            uint8_t* template2=finger.data[1];
+
+            vector<uint8_t> bothTemplates;
+            bothTemplates.reserve(BS2_TEMPLATE_PER_FINGER * BS2_FINGER_TEMPLATE_SIZE);
+            bothTemplates.insert(bothTemplates.end(), finger.data[0], finger.data[0] + BS2_FINGER_TEMPLATE_SIZE);
+            bothTemplates.insert(bothTemplates.end(), finger.data[1], finger.data[1] + BS2_FINGER_TEMPLATE_SIZE);
+
+            string bothBase64=fingerprintToBase64(bothTemplates.data(), bothTemplates.size());
+
+            pqxx::connection c(databaseConnection);
+            if(!c.is_open()){
+                Value json;
+                json["status"]="error";
+                json["message"]="database error";
+                json["code"]=500;
+                auto resp=HttpResponse::newHttpJsonResponse(json);
+                resp->setStatusCode(k500InternalServerError);
+                callback(resp);
+                return;
+            }
+
+            int maxFingerId=0;
+            try{
+                pqxx::work txn(c);
+                string query = "SELECT COALESCE(MAX(finger_id), 0) as max_finger_id FROM billing.dic.users_bio WHERE id_user=" + idParam;
+                pqxx::result result = txn.exec(query);
+                if(!result.empty()) {
+                    maxFingerId = result[0][0].as<int>(0);
+                }
+                txn.commit();
+            }
+            catch(const std::exception& e){
+                Value json;
+                json["status"]="error";
+                json["message"]=e.what();
+                json["code"]=500;
+                auto resp=HttpResponse::newHttpJsonResponse(json);
+                resp->setStatusCode(k500InternalServerError);
+                callback(resp);
+                return;
+            }
+
+            int newFingerId=maxFingerId+1;
+            int currentFpCount=0;
+            try{
+                pqxx::work txn(c);
+                string query="SELECT COUNT(*) FROM billing.dic.users_bio WHERE id_user=" + idParam + " AND finger_id=" + to_string(newFingerId);
+                pqxx::result result=txn.exec(query);
+                if(!result.empty()){currentFpCount=result[0][0].as<int>(0);}
+                txn.commit();
+            }
+            catch(const std::exception& e){
+                Value json;
+                json["status"]="error";
+                json["message"]=e.what();
+                json["code"]=500;
+                auto resp=HttpResponse::newHttpJsonResponse(json);
+                resp->setStatusCode(k500InternalServerError);
+                callback(resp);
+                return;
+            }
+
+            if(currentFpCount>=2){
+                Value json;
+                json["status"] = "error";
+                json["message"] = "this finger already has two templates";
+                json["code"] = 400;
+                auto resp = HttpResponse::newHttpJsonResponse(json);
+                resp->setStatusCode(k400BadRequest);
+                callback(resp);
+                return;
+            }
+
+            int newFpId = currentFpCount + 1;
+
+            Value json;
+            json["status"]="success";
+            json["code"]=200;
+            json["id_user"]=idParam;
+            json["finger_id"] = newFingerId;
+            json["finger_print_id"] = newFpId;
+            json["fp_retcode"]=1; //idk what this is
+            json["fp_score"]=outQuality;
+            json["fp_template"]=bothBase64; //GREATLY unsure so check twice
+            json["fp_image_width"]=imageWidth;
+            json["fp_image_height"]=imageHeight;
+            json["fp_image_format"]="raw"; //unsure...
+            json["fp_image_data"]=base64String;
+
+            free(base64String); //dont forget pls
         }
 
         void getAllUsers(const HttpRequestPtr &req, function<void(const HttpResponsePtr &)> &&callback){
