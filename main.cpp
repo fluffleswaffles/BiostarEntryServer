@@ -479,7 +479,7 @@ class UserCtrl : public HttpController<UserCtrl> {
             ADD_METHOD_TO(UserCtrl::deleteUnusedUsers,"/enroll/deleteUnused",Delete); //tested, works perfectly
             ADD_METHOD_TO(UserCtrl::deleteUser,"/enroll/deleteUser",Delete);
             ADD_METHOD_TO(UserCtrl::scanNewUser,"/enroll/scanNewUser",Post);
-            //ADD_METHOD_TO(UserCtrl::scanNewCard,"/enroll/scanNewCard",Post);
+            ADD_METHOD_TO(UserCtrl::scanNewCard,"/enroll/scanNewCard",Post);
             ADD_METHOD_TO(UserCtrl::scanToDb,"/enroll/scanToDb",Post);
             ADD_METHOD_TO(UserCtrl::getAllUsers,"/enroll/getAllUsers",Get);
             ADD_METHOD_TO(UserCtrl::loadFP,"/enroll/loadFP",Get);
@@ -971,6 +971,92 @@ class UserCtrl : public HttpController<UserCtrl> {
             free(template1Base64);
             free(template2Base64);
             return;
+        }
+
+        void scanNewCard(const HttpRequestPtr &req, function<void(const HttpResponsePtr &)> &&callback) {
+            auto idParam=req->getParameter("id");
+            if(idParam.empty()){
+                Value json;
+                json["error"] = "missing id";
+                json["code"] = 400;
+                auto resp = HttpResponse::newHttpJsonResponse(json);
+                resp->setStatusCode(k400BadRequest);
+                callback(resp);
+                return;
+            }
+            
+            bioStarSemaphore.acquire();
+            deviceUsedSemaphore.acquire();
+            BS2Card card={0};
+            int startScan=BS2_ScanCard(context, deviceId, &card, OnReadyToScanCallback);
+            deviceUsedSemaphore.release();
+            bioStarSemaphore.release();
+            printf("scan returned: %d\n", startScan);
+            if(startScan!=BS_SDK_SUCCESS){
+                printf("failed to start scan with code: %d\n", startScan);
+                Value json;
+                json["error"] = "failed to start scan";
+                json["code"] = 500;
+                auto resp = HttpResponse::newHttpJsonResponse(json);
+                resp->setStatusCode(k500InternalServerError);
+                callback(resp);
+                return;
+            }
+            
+            if(card.isSmartCard==0){
+                printf("card type: csn (0x%02X)\n", card.card.type);
+                printf("card size: %d\n", card.card.size);
+
+                bool hasData=false;
+                int startIdx=-1;
+                for(int i=0;i<card.card.size&&i<32;i++){if(card.card.data[i]!=0) {if(!hasData){startIdx=i;hasData=true;}}}
+                if(!hasData) {
+                    printf("card is all zeros\n");
+                    Value json;
+                    json["status"] = "error";
+                    json["error"] = "card is empty";
+                    json["code"] = 400;
+                    auto resp = HttpResponse::newHttpJsonResponse(json);
+                    resp->setStatusCode(k400BadRequest);
+                    callback(resp);
+                    return;
+                }
+
+                int uidSize = card.card.size - startIdx;
+                printf("uid size: %d bytes\n", uidSize);
+
+                char uidStr[128] = {0};
+                int offset = 0;
+
+                for(int i = startIdx; i < card.card.size && i < 32 && offset < 120; i++){
+                    offset+=snprintf(uidStr+offset,sizeof(uidStr)-offset,"%02X",card.card.data[i]);
+                    if(i<card.card.size-1&&offset<120){offset+=snprintf(uidStr+offset,sizeof(uidStr)-offset,":");}
+                }
+                
+                printf("uid: %s\n", uidStr);
+
+                string cardTypeStr;
+                //4 byte
+                if(uidSize==4){cardTypeStr="mifare classic";printf("card is mifare classic\n");}
+                //7 byte
+                else if(uidSize==7){cardTypeStr="mifare ultralight";printf("card is mifare ultralight\n");}
+                //8 byte
+                else if(uidSize==8){cardTypeStr="mifare"; printf("card is mifare\n");}
+                //??? 
+                else{cardTypeStr = "unknown";printf("card is unknown (%d bytes)\n", uidSize);}
+
+                printf("card scanned: %s\n", cardTypeStr.c_str());
+            } 
+            else{
+                Value json;
+                json["status"] = "error";
+                json["error"] = "smart cards not supported";
+                json["code"] = 400;
+                auto resp = HttpResponse::newHttpJsonResponse(json);
+                resp->setStatusCode(k400BadRequest);
+                callback(resp);
+                return;
+            }
         }
 
         void scanToDb(const HttpRequestPtr &req, function<void(const HttpResponsePtr &)> &&callback){
