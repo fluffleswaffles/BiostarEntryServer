@@ -40,16 +40,23 @@ class UserFingerprint{
 public:
     int fingerIndex=0;
     int flag=0;
+    bool valid=true; //false if any template for this finger was corrupt/short - must NOT be uploaded to the device
     vector<unsigned char> data;
     UserFingerprint()=default;
     UserFingerprint(int index, int flag, const vector<vector<unsigned char>>& templates):fingerIndex(index),flag(flag){
         data.resize(BS2_FINGER_TEMPLATE_SIZE * BS2_TEMPLATE_PER_FINGER);
+        if(templates.size() < BS2_TEMPLATE_PER_FINGER){
+            printf("finger_id=%d has only %zu/%d templates. marking invalid\n", index, templates.size(), BS2_TEMPLATE_PER_FINGER);
+            valid=false;
+        }
         for(size_t i = 0; i < templates.size() && i < BS2_TEMPLATE_PER_FINGER; ++i){
             size_t offset=BS2_FINGER_TEMPLATE_SIZE*i;
-            size_t copySize=std::min(templates[i].size(), (size_t)BS2_FINGER_TEMPLATE_SIZE);
-            if (templates[i].size() != BS2_FINGER_TEMPLATE_SIZE){printf("template size %zu != expected %d\n", templates[i].size(), BS2_FINGER_TEMPLATE_SIZE);}
-            copy(templates[i].begin(), templates[i].begin()+copySize,data.begin() + offset);
-            if(copySize<BS2_FINGER_TEMPLATE_SIZE){fill(data.begin()+offset+copySize,data.begin()+offset+BS2_FINGER_TEMPLATE_SIZE, 0);}
+            if (templates[i].size() != BS2_FINGER_TEMPLATE_SIZE){
+                printf("[WARN] finger_id=%d template size %zu != expected %d - discarding this finger, it will NOT be uploaded to the device\n", index, templates[i].size(), BS2_FINGER_TEMPLATE_SIZE);
+                valid=false;
+                continue;
+            }
+            copy(templates[i].begin(), templates[i].end(), data.begin() + offset);
         }
     }
 };
@@ -65,7 +72,7 @@ public:
     int numCards=0;
     int numFingers=0;
     int numFaces=0;
-    BS2UserSetting userSetting;
+    BS2UserSetting userSetting{};
     string userName = "";
     vector<UserFingerprint> userFingersPrint;
 };
@@ -103,7 +110,7 @@ vector<unsigned char> base64_decode(const string& in){
         if(T[c] == -1){continue;} 
         val = (val << 6) + T[c];
         valb += 6;
-        if(valb >= 0){out.push_back(static_cast<unsigned char>((val >> valb)&0xFF));}
+        if(valb >= 0){out.push_back(static_cast<unsigned char>((val >> valb)&0xFF)); valb -= 8;}
     }
     return out;
 }
@@ -206,10 +213,18 @@ bool getUserFP(int userId,vector<UserFingerprint>& fingerprints){
     for(const auto& row : r){
         int fingerId = row["finger_id"].as<int>();
         string fpTemplate=row["fp_template"].as<string>();
+        printf("getUserFP raw string len=%zu for finger_id=%d\n", fpTemplate.length(), fingerId);
         vector<unsigned char> templateData=base64_decode(fpTemplate);
         fingerGroups[fingerId].push_back(move(templateData));
     }
-    for(auto& [fingerId, templates] : fingerGroups){fingerprints.emplace_back(fingerId, 0, templates);}
+    for(auto& [fingerId, templates] : fingerGroups){
+        UserFingerprint ufp(fingerId, 0, templates);
+        if(!ufp.valid){
+            printf("user %d: finger_id=%d is corrupted in the database. skipping it\n", userId, fingerId);
+            continue;
+        }
+        fingerprints.push_back(move(ufp));
+    }
     return !fingerprints.empty();
 }
 
@@ -229,12 +244,11 @@ bool getUsersToUpload(vector<User>& bioUsers, bool all){
     printf("%zu rows from db\n",r.size());
     for(const auto& row : r){
         int idUser = row["id_user"].as<int>();
-        int numFingers = row["num_fingers"].as<int>();
         vector<UserFingerprint> fps;
-        if(!getUserFP(idUser, fps)){printf("no fingerprints for user %d, skipping\n", idUser);continue;}
+        if(!getUserFP(idUser, fps)){printf("no valid fingerprints for user %d, skipping\n", idUser);continue;}
         User user;
         user.userId = idUser;
-        user.numFingers = numFingers;
+        user.numFingers = static_cast<int>(fps.size());
         user.userFingersPrint = move(fps);
         bioUsers.push_back(move(user));
     }
@@ -327,17 +341,19 @@ vector<UserUploadResult> UploadUsers(vector<User> bioUsers){
         user.faceChecksum=static_cast<uint8_t>(bioUser.faceChecksum);
 
         user.numCards=deviceInfo.cardSupported ? static_cast<unsigned char>(bioUser.numCards) : 0;
-        user.numFingers=deviceInfo.fingerSupported ? static_cast<unsigned char>(bioUser.numFingers) : 0;
+        size_t validFingerCount = bioUser.userFingersPrint.size();
+        user.numFingers=deviceInfo.fingerSupported ? static_cast<unsigned char>(validFingerCount) : 0;
         user.numFaces=deviceInfo.faceSupported ? static_cast<unsigned char>(bioUser.numFaces) : 0;
 
         BS2UserBlob userBlob[1];
+        memset(&userBlob[0], 0, sizeof(BS2UserBlob));
         userBlob[0].user=user;
-        userBlob[0].setting.startTime=static_cast<unsigned int>(bioUser.userSetting.startTime);
-        userBlob[0].setting.endTime=static_cast<unsigned int>(bioUser.userSetting.endTime);
-        userBlob[0].setting.fingerAuthMode=static_cast<unsigned char>(bioUser.userSetting.fingerAuthMode);
-        userBlob[0].setting.cardAuthMode=static_cast<unsigned char>(bioUser.userSetting.cardAuthMode);
-        userBlob[0].setting.idAuthMode=static_cast<unsigned char>(bioUser.userSetting.idAuthMode);
-        userBlob[0].setting.securityLevel=static_cast<unsigned char>(bioUser.userSetting.securityLevel);
+        userBlob[0].setting.startTime = 0;
+        userBlob[0].setting.endTime = 0;
+        userBlob[0].setting.idAuthMode = 0;
+        userBlob[0].setting.securityLevel = 0;
+        userBlob[0].setting.cardAuthMode = deviceInfo.cardSupported ? 1 : 0;
+        userBlob[0].setting.fingerAuthMode = deviceInfo.fingerSupported ? 0 : 0;
 
         fill_n(userBlob[0].user_name, BS2_USER_NAME_LEN, 0); //user_name not name like in docs (i'm guessing)
         if(static_cast<bool>(deviceInfo.userNameSupported)){
@@ -354,12 +370,14 @@ vector<UserUploadResult> UploadUsers(vector<User> bioUsers){
         fill_n(userBlob[0].accessGroupId, BS2_MAX_ACCESS_GROUP_PER_USER, 0); //no access groups
 
         if(user.numFingers>0){
-            userBlob[0].fingerObjs=new BS2Fingerprint[user.numFingers];
+            userBlob[0].fingerObjs=new BS2Fingerprint[validFingerCount];
             BS2Fingerprint* currFingerObjs=userBlob[0].fingerObjs;
-            for(const auto& ufp : bioUser.userFingersPrint){ //possible heap buffer overflow, fix later TODO TODO TODO TODO TODO
+            size_t written=0;
+            for(const auto& ufp : bioUser.userFingersPrint){
+                if(written>=validFingerCount){break;} //extra safety net it should never trigger
                 unsigned char fingerIndex=static_cast<unsigned char>(ufp.fingerIndex);
                 unsigned char fingerFlag=static_cast<unsigned char>(ufp.flag);
-                auto templateData = ufp.data;
+                const auto& templateData = ufp.data;
 
                 unsigned char* bytePtr=reinterpret_cast<unsigned char*>(currFingerObjs);
                 *bytePtr=fingerIndex;bytePtr++;
@@ -369,12 +387,15 @@ vector<UserUploadResult> UploadUsers(vector<User> bioUsers){
 
                 bytePtr+=templateSize;
                 currFingerObjs=reinterpret_cast<BS2Fingerprint*>(bytePtr);
+                written++;
             }
         }
         else{userBlob[0].fingerObjs=nullptr;}
 
+        printf("TRYING TO ENROLL NOW\n");
         int enrollResult=BS2_EnrolUser(context,deviceId,userBlob,1,1);
         enrollResult==BS_SDK_SUCCESS ? uur.emplace_back(bioUser.userId,1) : uur.emplace_back(bioUser.userId,0);
+        printf("enroll result = %d\n",enrollResult);
 
         // cleanup
         if(userBlob[0].cardObjs!=nullptr){delete[] userBlob[0].cardObjs;}
@@ -430,6 +451,26 @@ static void OnReadyToScanCallback(BS2_DEVICE_ID deviceId, uint32_t sequence){
     readyToScanAction(context,deviceId);
 }
 
+void printFingerprintConfig(const BS2FingerprintConfig& config) {
+    printf("securityLevel:%u\n", config.securityLevel);
+    printf("fastMode:%u\n", config.fastMode);
+    printf("sensitivity:%u\n", config.sensitivity);
+    printf("sensorMode:%u\n", config.sensorMode);
+    printf("templateFormat:%u (0x%04X)\n", config.templateFormat, config.templateFormat);
+    printf("scanTimeout:%u ms\n", config.scanTimeout);
+    printf("successiveScan:%u\n", config.successiveScan);
+    printf("advancedEnrollment:%u\n", config.advancedEnrollment);
+    printf("showImage:%u\n", config.showImage);
+    printf("lfdLevel:%u\n", config.lfdLevel);
+    printf("checkDuplicate:%s\n", config.checkDuplicate ? "true" : "false");
+    
+    printf("reserved3:");
+    for(int i = 0; i < 31; i++) {
+        printf("%02X ", config.reserved3[i]);
+    }
+    printf("\n");
+}
+
 class UserCtrl : public HttpController<UserCtrl> {
     public:
         METHOD_LIST_BEGIN
@@ -438,12 +479,19 @@ class UserCtrl : public HttpController<UserCtrl> {
             ADD_METHOD_TO(UserCtrl::deleteUnusedUsers,"/enroll/deleteUnused",Delete); //tested, works perfectly
             ADD_METHOD_TO(UserCtrl::deleteUser,"/enroll/deleteUser",Delete);
             ADD_METHOD_TO(UserCtrl::scanNewUser,"/enroll/scanNewUser",Post);
+            //ADD_METHOD_TO(UserCtrl::scanNewCard,"/enroll/scanNewCard",Post);
             ADD_METHOD_TO(UserCtrl::scanToDb,"/enroll/scanToDb",Post);
             ADD_METHOD_TO(UserCtrl::getAllUsers,"/enroll/getAllUsers",Get);
             ADD_METHOD_TO(UserCtrl::loadFP,"/enroll/loadFP",Get);
         METHOD_LIST_END
 
         void pingEndpoint(const HttpRequestPtr &req, function<void(const HttpResponsePtr &)> &&callback){
+            /*bioStarSemaphore.acquire();
+            BS2FingerprintConfig config;
+            int fpInfo=BS2_GetFingerprintConfig(context, deviceId, &config);
+            if(fpInfo==BS_SDK_SUCCESS){printFingerprintConfig(config);}
+            else{printf("what the fuck are you doing?\n");}
+            bioStarSemaphore.release();*/
             Value json;
             json["status"]="success";
             json["message"]="PONG";
@@ -466,6 +514,7 @@ class UserCtrl : public HttpController<UserCtrl> {
                 callback(resp);
                 return;
             }
+            printf("trying to sync now!\n");
             vector<User> bioUsers;
             bool allCheck;
             istringstream(allParam)>>boolalpha>>allCheck;
@@ -799,6 +848,7 @@ class UserCtrl : public HttpController<UserCtrl> {
 
             char* template1Base64=fingerprintToBase64(finger.data[0], BS2_FINGER_TEMPLATE_SIZE);
             char* template2Base64=fingerprintToBase64(finger.data[1], BS2_FINGER_TEMPLATE_SIZE);
+            printf("[DEBUG] template1 raw len: %zu, template2 raw len: %zu (expect 512 each)\n",strlen(template1Base64), strlen(template2Base64));
             if(!template1Base64||!template2Base64){
                 Value json;
                 json["error"] = "error encoding fingerprint templates";
@@ -994,6 +1044,7 @@ class UserCtrl : public HttpController<UserCtrl> {
                     int fp_retcode=item["fp_retcode"].asInt();
                     int fp_score=item["fp_score"].asInt();
                     string fp_template=item["fp_template"].asString();
+                    printf("fp_template received in scanToDb, len=%zu (expect 512)\n", fp_template.length());
                     int fp_image_width=item["fp_image_width"].asInt();
                     int fp_image_height=item["fp_image_height"].asInt();
                     string fp_image_format=item["fp_image_format"].asString();
@@ -1002,10 +1053,10 @@ class UserCtrl : public HttpController<UserCtrl> {
                     try{
                         pqxx::work txn(c);
                         std::string bioUpd=R"( INSERT INTO billing.dic.users_bio_upd (id_user, date_scan) VALUES ($1, now()) ON CONFLICT (id_user)  DO UPDATE SET date_scan = now() )";
-                        string bioInsert=R"( INSERT INTO billing.dic.users_bio (id_user, finger_id, finger_print_id, fp_retcode, fp_template, fp_image_width, fp_image_height, fp_image_format, fp_image_data) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9); )";
+                        string bioInsert=R"( INSERT INTO billing.dic.users_bio (id_user, finger_id, finger_print_id, fp_retcode, fp_score, fp_template, fp_image_width, fp_image_height, fp_image_format, fp_image_data) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10); )";
 
                         txn.exec_params(bioUpd, id_user);
-                        txn.exec_params(bioInsert,id_user,finger_id,finger_print_id,fp_retcode,fp_template,fp_image_width,fp_image_height,fp_image_format,fp_image_data);
+                        txn.exec_params(bioInsert,id_user,finger_id,finger_print_id,fp_retcode,fp_score,fp_template,fp_image_width,fp_image_height,fp_image_format,fp_image_data);
                         
                         txn.commit();
                     }
