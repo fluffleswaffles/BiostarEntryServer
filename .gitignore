@@ -3,3 +3,5 @@ lib/
 bin/
 .vscode/
 public/assets/logo.png
+build
+uploads
