@@ -15,6 +15,7 @@
 #include <memory>
 #include <algorithm>
 #include <csetjmp>
+#include <cstddef>
 #include <jpeglib.h>
 #include <jerror.h>
 
@@ -61,6 +62,19 @@ public:
     }
 };
 
+// mask value from docs - 0x0020
+constexpr BS2_USER_MASK USER_MASK_CARD = static_cast<BS2_USER_MASK>(0x0020);
+
+class UserCard{
+public:
+    int smartcardId=0;
+    int type=0;
+    int size=0;
+    vector<unsigned char> data;
+    UserCard()=default;
+    UserCard(int smartcardId,int type,int size,vector<unsigned char> data):smartcardId(smartcardId),type(type),size(size),data(move(data)){}
+};
+
 class User{
 public:
     int userId=0;
@@ -75,6 +89,7 @@ public:
     BS2UserSetting userSetting{};
     string userName = "";
     vector<UserFingerprint> userFingersPrint;
+    vector<UserCard> userCards;
 };
 
 class UserUploadResult {
@@ -228,30 +243,69 @@ bool getUserFP(int userId,vector<UserFingerprint>& fingerprints){
     return !fingerprints.empty();
 }
 
-bool getUsersToUpload(vector<User>& bioUsers, bool all){
+bool getUserCards(int userId, vector<UserCard>& cards){
     pqxx::connection c(databaseConnection);
     if(!c.is_open()){
         printf("database is not open\n");
         return false;
     }
     pqxx::work txn(c);
-    string query = R"(WITH _t AS (SELECT id_user, count(DISTINCT finger_id) AS num_fingers FROM billing.dic.users_bio GROUP BY id_user) SELECT _t.* FROM _t INNER JOIN billing.dic.v_users u ON u.id = _t.id_user AND u.active)";
-    if(!all){query+=R"( INNER JOIN billing.dic.users_bio_upd bu ON bu.id_user = _t.id_user AND bu.date_scan > COALESCE(bu.date_enroll, '19000101'::date))";}
+    string query = "SELECT smartcard_id, smartcard_type, smartcard_data_size, smartcard_data FROM billing.dic.users_cards WHERE id_user="+to_string(userId)+" ORDER BY smartcard_id";
     pqxx::result r=txn.exec(query);
     txn.commit();
+    if(r.empty()){return false;}
 
-    if(r.empty()){printf("empty result from db\n");return false;}
-    printf("%zu rows from db\n",r.size());
     for(const auto& row : r){
+        int smartcardId=row["smartcard_id"].as<int>();
+        int type=row["smartcard_type"].as<int>();
+        int size=row["smartcard_data_size"].as<int>();
+        pqxx::bytes raw=row["smartcard_data"].as<pqxx::bytes>();
+        vector<unsigned char> data(reinterpret_cast<const unsigned char*>(raw.data()), reinterpret_cast<const unsigned char*>(raw.data())+raw.size());
+        cards.emplace_back(smartcardId, type, size, move(data));
+    }
+    return !cards.empty();
+}
+
+bool getUsersToUpload(vector<User>& bioUsers, bool all) {
+    pqxx::connection c(databaseConnection);
+    if (!c.is_open()){
+        printf("database is not open\n");
+        return false;
+    }
+
+    string query = R"(WITH users_with_bio AS (SELECT DISTINCT id_user FROM billing.dic.users_bio), users_with_cards AS (SELECT DISTINCT id_user FROM billing.dic.users_cards),all_users AS (SELECT id_user FROM users_with_bio UNION SELECT id_user FROM users_with_cards) SELECT au.id_user FROM all_users au INNER JOIN billing.dic.v_users u ON u.id = au.id_user AND u.active )";
+    if(!all){query += R"(INNER JOIN billing.dic.users_bio_upd bu ON bu.id_user = au.id_user WHERE bu.date_scan > COALESCE(bu.date_enroll, '1900-01-01'::date))";
+    }
+
+    pqxx::work txn(c);
+    pqxx::result r = txn.exec(query);
+    txn.commit();
+
+    if (r.empty()) {
+        printf("empty result from db\n");
+        return false;
+    }
+
+    printf("%zu rows from db\n", r.size());
+
+    for (const auto& row : r) {
         int idUser = row["id_user"].as<int>();
         vector<UserFingerprint> fps;
-        if(!getUserFP(idUser, fps)){printf("no valid fingerprints for user %d, skipping\n", idUser);continue;}
+        bool hasFps=getUserFP(idUser, fps);
+        vector<UserCard> cards;
+        bool hasCards=getUserCards(idUser, cards);
+        if(!hasFps && !hasCards){printf("user %d has no fingerprints or cards, skipping\n", idUser);continue;}
+
         User user;
         user.userId = idUser;
         user.numFingers = static_cast<int>(fps.size());
         user.userFingersPrint = move(fps);
+        user.numCards = static_cast<int>(cards.size());
+        user.userCards = move(cards);
+
         bioUsers.push_back(move(user));
     }
+
     printf("%zu users ready for upload\n", bioUsers.size());
     return !bioUsers.empty();
 }
@@ -340,7 +394,8 @@ vector<UserUploadResult> UploadUsers(vector<User> bioUsers){
         user.fingerChecksum=static_cast<uint8_t>(bioUser.fingerChecksum);
         user.faceChecksum=static_cast<uint8_t>(bioUser.faceChecksum);
 
-        user.numCards=deviceInfo.cardSupported ? static_cast<unsigned char>(bioUser.numCards) : 0;
+        size_t validCardCount = deviceInfo.cardSupported ? bioUser.userCards.size() : 0;
+        user.numCards=static_cast<unsigned char>(validCardCount);
         size_t validFingerCount = bioUser.userFingersPrint.size();
         user.numFingers=deviceInfo.fingerSupported ? static_cast<unsigned char>(validFingerCount) : 0;
         user.numFaces=deviceInfo.faceSupported ? static_cast<unsigned char>(bioUser.numFaces) : 0;
@@ -350,22 +405,46 @@ vector<UserUploadResult> UploadUsers(vector<User> bioUsers){
         userBlob[0].user=user;
         userBlob[0].setting.startTime = 0;
         userBlob[0].setting.endTime = 0;
-        userBlob[0].setting.idAuthMode = 0;
+        /*
+        if(deviceInfo.fingerSupported && bioUser.numFingers > 0){userBlob[0].setting.fingerAuthMode=0;} 
+        else{userBlob[0].setting.fingerAuthMode = 254;}
+        if (deviceInfo.cardSupported && bioUser.numCards > 0) {
+            if(bioUser.numFingers > 0){userBlob[0].setting.cardAuthMode=3;} 
+            else{userBlob[0].setting.cardAuthMode=2;}
+        } 
+        else{userBlob[0].setting.cardAuthMode = 254;}
+        */
+        userBlob[0].setting.cardAuthMode=2;
+        userBlob[0].setting.fingerAuthMode=0;
+        userBlob[0].setting.idAuthMode = 7;
         userBlob[0].setting.securityLevel = 0;
-        userBlob[0].setting.cardAuthMode = deviceInfo.cardSupported ? 1 : 0;
-        userBlob[0].setting.fingerAuthMode = deviceInfo.fingerSupported ? 0 : 0;
+
+        printf("cardAuthMode:%d\n",userBlob[0].setting.cardAuthMode);
+        printf("fingerAuthMode:%d\n",userBlob[0].setting.fingerAuthMode);
 
         fill_n(userBlob[0].user_name, BS2_USER_NAME_LEN, 0); //user_name not name like in docs (i'm guessing)
-        if(static_cast<bool>(deviceInfo.userNameSupported)){
-            string& userNameStr=bioUser.userName;
-            size_t copyLength=min(userNameStr.length(),static_cast<size_t>(BS2_USER_NAME_LEN));
-            memcpy(userBlob[0].user_name,userNameStr.c_str(),copyLength);
+        if (deviceInfo.userNameSupported) {
+            string& userNameStr = bioUser.userName;
+            size_t copyLength = min(userNameStr.length(), static_cast<size_t>(BS2_USER_NAME_LEN));
+            memcpy(userBlob[0].user_name, userNameStr.c_str(), copyLength);
         }
 
         userBlob[0].user_photo.size=0;
         fill_n(userBlob[0].user_photo.data, BS2_USER_PHOTO_SIZE, 0);//no photos
         fill_n(userBlob[0].pin, BS2_PIN_HASH_SIZE, 0); // no pins
-        user.numCards>0 ? userBlob[0].cardObjs=new BS2CSNCard[user.numCards] : userBlob[0].cardObjs=nullptr; //no cards
+        if(validCardCount>0){
+            userBlob[0].cardObjs=new BS2CSNCard[validCardCount];
+            for(size_t c=0;c<validCardCount;c++){
+                const UserCard& uc=bioUser.userCards[c];
+                BS2CSNCard& csn=userBlob[0].cardObjs[c];
+                memset(&csn, 0, sizeof(BS2CSNCard));
+                csn.type=static_cast<uint8_t>(uc.type);
+                csn.size=static_cast<uint8_t>(BS2_CARD_DATA_SIZE); //must be the fixed value 32 (why?)
+                size_t copyLen=min(uc.data.size(),static_cast<size_t>(BS2_CARD_DATA_SIZE));
+                memcpy(csn.data, uc.data.data(), copyLen);
+            }
+        }
+        else{userBlob[0].cardObjs=nullptr;} //no cards
         userBlob[0].faceObjs=nullptr; //no faces
         fill_n(userBlob[0].accessGroupId, BS2_MAX_ACCESS_GROUP_PER_USER, 0); //no access groups
 
@@ -394,13 +473,42 @@ vector<UserUploadResult> UploadUsers(vector<User> bioUsers){
 
         printf("TRYING TO ENROLL NOW\n");
         int enrollResult=BS2_EnrolUser(context,deviceId,userBlob,1,1);
-        enrollResult==BS_SDK_SUCCESS ? uur.emplace_back(bioUser.userId,1) : uur.emplace_back(bioUser.userId,0);
         printf("enroll result = %d\n",enrollResult);
 
         // cleanup
         if(userBlob[0].cardObjs!=nullptr){delete[] userBlob[0].cardObjs;}
         if(userBlob[0].fingerObjs!=nullptr){delete[] userBlob[0].fingerObjs;}
         if(userBlob[0].faceObjs!=nullptr){delete[] userBlob[0].faceObjs;}
+
+        bool cardsOk=true; //stays true when there's nothing to do
+        if(enrollResult==BS_SDK_SUCCESS && deviceInfo.cardSupported && !bioUser.userCards.empty()){
+            size_t cardCount=bioUser.userCards.size();
+
+            BS2UserBlob cardBlob;
+            memset(&cardBlob, 0, sizeof(BS2UserBlob));
+            cardBlob.user=user;
+            cardBlob.user.numCards=static_cast<unsigned char>(cardCount);
+            cardBlob.cardObjs=new BS2CSNCard[cardCount];
+
+            for(size_t c=0;c<cardCount;c++){
+                const UserCard& uc=bioUser.userCards[c];
+                BS2CSNCard& csn=cardBlob.cardObjs[c];
+                memset(&csn, 0, sizeof(BS2CSNCard));
+                csn.type=static_cast<uint8_t>(uc.type);
+                csn.size=static_cast<uint8_t>(BS2_CARD_DATA_SIZE); //must be the fixed value 32 (why?)
+                size_t copyLen=min(uc.data.size(),static_cast<size_t>(BS2_CARD_DATA_SIZE));
+                memcpy(csn.data, uc.data.data(), copyLen);
+            }
+
+            printf("trying to push %zu cards\n", cardCount);
+            int cardUpdateResult=BS2_PartialUpdateUser(context,deviceId,USER_MASK_CARD,&cardBlob,1);
+            printf("card partial update result: %d\n", cardUpdateResult);
+            cardsOk=(cardUpdateResult==BS_SDK_SUCCESS);
+
+            delete[] cardBlob.cardObjs;
+        }
+
+        (enrollResult==BS_SDK_SUCCESS && cardsOk) ? uur.emplace_back(bioUser.userId,1) : uur.emplace_back(bioUser.userId,0);
     }
     return uur;
 }
@@ -483,6 +591,7 @@ class UserCtrl : public HttpController<UserCtrl> {
             ADD_METHOD_TO(UserCtrl::scanToDb,"/enroll/scanToDb",Post);
             ADD_METHOD_TO(UserCtrl::getAllUsers,"/enroll/getAllUsers",Get);
             ADD_METHOD_TO(UserCtrl::loadFP,"/enroll/loadFP",Get);
+            ADD_METHOD_TO(UserCtrl::loadCards,"/enroll/loadCards",Get);
         METHOD_LIST_END
 
         void pingEndpoint(const HttpRequestPtr &req, function<void(const HttpResponsePtr &)> &&callback){
@@ -1046,6 +1155,33 @@ class UserCtrl : public HttpController<UserCtrl> {
                 else{cardTypeStr = "unknown";printf("card is unknown (%d bytes)\n", uidSize);}
 
                 printf("card scanned: %s\n", cardTypeStr.c_str());
+
+                char* dataBase64=fingerprintToBase64(card.card.data, card.card.size);
+                if(!dataBase64){
+                    Value json;
+                    json["status"] = "error";
+                    json["error"] = "error encoding card data";
+                    json["code"] = 500;
+                    auto resp = HttpResponse::newHttpJsonResponse(json);
+                    resp->setStatusCode(k500InternalServerError);
+                    callback(resp);
+                    return;
+                }
+
+                Value json;
+                json["status"] = "success";
+                json["code"] = 200;
+                json["id_user"] = idParam;
+                json["smartcard_type"] = static_cast<int>(card.card.type);
+                json["smartcard_header"] = string(uidStr);
+                json["smartcard_data_size"] = static_cast<int>(card.card.size);
+                json["smartcard_data"] = dataBase64;
+
+                auto resp = HttpResponse::newHttpJsonResponse(json);
+                resp->setStatusCode(k200OK);
+                callback(resp);
+                free(dataBase64);
+                return;
             } 
             else{
                 Value json;
@@ -1073,10 +1209,13 @@ class UserCtrl : public HttpController<UserCtrl> {
             }
 
             const Json::Value& scans = (*json)["scans"];
-            if(!scans.isArray() || scans.size() == 0){
+            const Json::Value& cards = (*json)["cards"];
+            bool hasScans = scans.isArray() && scans.size() > 0;
+            bool hasCards = cards.isArray() && cards.size() > 0;
+            if(!hasScans && !hasCards){
                 Value result;
                 result["status"] = "error";
-                result["message"] = "scans array is required";
+                result["message"] = "at least one of scans/cards arrays is required";
                 result["code"] = 400;
                 auto resp = HttpResponse::newHttpJsonResponse(result);
                 resp->setStatusCode(k400BadRequest);
@@ -1096,7 +1235,7 @@ class UserCtrl : public HttpController<UserCtrl> {
                 return;
             }
 
-            if (scans.isArray()){
+            if (hasScans){
                 for(Value::ArrayIndex i=0; i<scans.size(); ++i){
                     const Value& item = scans[i];
                     int id_user=0;
@@ -1159,12 +1298,86 @@ class UserCtrl : public HttpController<UserCtrl> {
                 }
             }
 
+            if (hasCards){
+                for(Value::ArrayIndex i=0; i<cards.size(); ++i){
+                    const Value& item = cards[i];
+                    int id_user=0;
+                    try{
+                        string id_user_str = item["id_user"].asString();
+                        if(id_user_str.empty()){
+                            Value json;
+                            json["status"]="error";
+                            json["message"]="incorrect user id";
+                            json["code"]=400;
+                            auto resp=HttpResponse::newHttpJsonResponse(json);
+                            resp->setStatusCode(k400BadRequest);
+                            callback(resp);
+                            return;
+                        }
+                        id_user = std::stoi(id_user_str);
+                    }
+                    catch (const exception& e) {
+                        Value result;
+                        result["status"] = "error";
+                        result["message"] = "invalid user id format: " + std::string(e.what());
+                        result["code"] = 400;
+                        auto resp = HttpResponse::newHttpJsonResponse(result);
+                        resp->setStatusCode(k400BadRequest);
+                        callback(resp);
+                        return;
+                    }
+
+                    if(!item.isMember("smartcard_id")){
+                        Value result;
+                        result["status"] = "error";
+                        result["message"] = "smartcard_id is required for each card";
+                        result["code"] = 400;
+                        auto resp = HttpResponse::newHttpJsonResponse(result);
+                        resp->setStatusCode(k400BadRequest);
+                        callback(resp);
+                        return;
+                    }
+                    int smartcard_id=item["smartcard_id"].asInt();
+                    int smartcard_type=item["smartcard_type"].asInt();
+                    string smartcard_header=item["smartcard_header"].asString();
+                    int smartcard_data_size=item["smartcard_data_size"].asInt();
+                    string smartcard_data_b64=item["smartcard_data"].asString();
+                    printf("smartcard_data received in scanToDb, base64 len=%zu\n", smartcard_data_b64.length());
+
+                    vector<unsigned char> rawData=base64_decode(smartcard_data_b64);
+                    pqxx::bytes smartcard_data(rawData.size());
+                    memcpy(smartcard_data.data(), rawData.data(), rawData.size());
+
+                    try{
+                        pqxx::work txn(c);
+
+                        pqxx::result existing=txn.exec_params("SELECT user_card_id FROM billing.dic.users_cards WHERE id_user=$1 AND smartcard_id=$2",id_user, smartcard_id);
+                        if(!existing.empty()){txn.exec_params(R"(UPDATE billing.dic.users_cards SET smartcard_type=$3, smartcard_header=$4, smartcard_data_size=$5, smartcard_data=$6, updated_at=now() WHERE id_user=$1 AND smartcard_id=$2)",id_user, smartcard_id, smartcard_type, smartcard_header, smartcard_data_size, smartcard_data);}
+                        else{txn.exec_params(R"(INSERT INTO billing.dic.users_cards (id_user, smartcard_id, smartcard_type, smartcard_header, smartcard_data_size, smartcard_data, created_at, updated_at, user_card_count) VALUES ($1, $2, $3, $4, $5, $6, now(), now(), 0))",id_user, smartcard_id, smartcard_type, smartcard_header, smartcard_data_size, smartcard_data);}
+                        txn.exec_params(R"(UPDATE billing.dic.users_cards SET user_card_count=(SELECT COUNT(*) FROM billing.dic.users_cards uc WHERE uc.id_user=$1) WHERE id_user=$1)",id_user);
+                        txn.exec_params("INSERT INTO billing.dic.users_bio_upd (id_user, date_scan) VALUES ($1, now()) ON CONFLICT (id_user) DO UPDATE SET date_scan = now()",id_user);
+                        txn.commit();
+                    }
+                    catch(const exception& e){
+                        Value result;
+                        result["status"] = "error";
+                        result["message"] = e.what();
+                        result["code"] = 500;
+                        auto resp = HttpResponse::newHttpJsonResponse(result);
+                        resp->setStatusCode(k500InternalServerError);
+                        callback(resp);
+                        return;
+                    }
+                }
+            }
+
             Value result;
             result["status"] = "success";
             result["message"] = "scans accepted";
             result["code"] = 200;
             result["userId"] = (*json)["userId"].asInt();
-            result["savedScans"] = scans.size();
+            result["savedScans"] = hasScans ? scans.size() : 0;
+            result["savedCards"] = hasCards ? cards.size() : 0;
 
             auto resp = HttpResponse::newHttpJsonResponse(result);
             resp->setStatusCode(k200OK);
@@ -1306,6 +1519,76 @@ class UserCtrl : public HttpController<UserCtrl> {
                 callback(resp);
             }
         }
+
+        void loadCards(const HttpRequestPtr &req, function<void(const HttpResponsePtr &)> &&callback){
+            auto idParam = req->getParameter("id");
+            if(idParam.empty()){
+                Value json;
+                json["error"] = "missing id";
+                json["code"] = 400;
+                auto resp = HttpResponse::newHttpJsonResponse(json);
+                resp->setStatusCode(k400BadRequest);
+                callback(resp);
+                return;
+            }
+            pqxx::connection c(databaseConnection);
+            if(!c.is_open()){
+                Value json;
+                json["status"]="error";
+                json["message"]="database error";
+                json["code"]=500;
+                auto resp=HttpResponse::newHttpJsonResponse(json);
+                resp->setStatusCode(k500InternalServerError);
+                callback(resp);
+                return;
+            }
+            try{
+                long userId = stol(idParam);
+                pqxx::work txn(c);
+                string query = "SELECT user_card_id, id_user, smartcard_id, smartcard_type, smartcard_header, smartcard_data_size, smartcard_data, created_at, updated_at, user_card_count FROM billing.dic.users_cards WHERE id_user="+to_string(userId)+" ORDER BY smartcard_id";
+                pqxx::result r = txn.exec(query);
+                txn.commit();
+
+                Value resultArray = arrayValue;
+                for(const auto& row : r){
+                    pqxx::bytes raw=row["smartcard_data"].as<pqxx::bytes>();
+                    char* dataBase64=fingerprintToBase64(reinterpret_cast<const uint8_t*>(raw.data()), static_cast<uint32_t>(raw.size()));
+
+                    Value cardObject = objectValue;
+                    cardObject["user_card_id"]=row["user_card_id"].as<int>();
+                    cardObject["id_user"]=row["id_user"].as<int>();
+                    cardObject["smartcard_id"]=row["smartcard_id"].as<int>();
+                    cardObject["smartcard_type"]=row["smartcard_type"].as<int>();
+                    cardObject["smartcard_header"]=row["smartcard_header"].as<string>();
+                    cardObject["smartcard_data_size"]=row["smartcard_data_size"].as<int>();
+                    cardObject["smartcard_data"]=dataBase64?string(dataBase64):"";
+                    cardObject["created_at"]=row["created_at"].as<string>();
+                    cardObject["updated_at"]=row["updated_at"].as<string>();
+                    cardObject["user_card_count"]=row["user_card_count"].as<int>();
+
+                    if(dataBase64){free(dataBase64);}
+                    resultArray.append(cardObject);
+                }
+
+                Value json;
+                json["status"]="success";
+                json["data"]=resultArray;
+                json["count"]=static_cast<int>(resultArray.size());
+                json["code"]=200;
+                auto resp=HttpResponse::newHttpJsonResponse(json);
+                resp->setStatusCode(k200OK);
+                callback(resp);
+            }
+            catch(const std::exception& e){
+                Value json;
+                json["status"] = "error";
+                json["message"] = e.what();
+                json["code"] = 500;
+                auto resp = HttpResponse::newHttpJsonResponse(json);
+                resp->setStatusCode(k500InternalServerError);
+                callback(resp);
+            }
+        }
 };
 
 //using raii bc old device semaphore breaks
@@ -1364,11 +1647,16 @@ Task<> fetchBioStarData(){
                                     for(uint32_t i=0;i<numLog;i++){
                                         BS2Event eventLog=outEventLogObjs[i];
                                         int64_t parsedUserId = 0;
-                                        string userIdStr(eventLog.userID);
+                                        string userIdStr(eventLog.userID, strnlen(eventLog.userID, BS2_USER_ID_SIZE));
                                         if (!userIdStr.empty()){try{parsedUserId=stoll(userIdStr);}catch(...){parsedUserId=0;}}
                                         time_t log_raw_time = static_cast<time_t>(eventLog.dateTime);
                                         char log_time_str[80];
                                         strftime(log_time_str, sizeof(log_time_str), "%Y-%m-%d %H:%M:%S", std::localtime(&log_raw_time));
+
+                                        if (parsedUserId < 0 || parsedUserId > std::numeric_limits<int32_t>::max()) {
+                                            printf("event id=%d has suspicious user_id=%lld, skipping\n", eventLog.id, (long long)parsedUserId);
+                                            continue;
+                                        }
 
                                         txn.exec_prepared("insert_attendance",deviceId,eventLog.id,parsedUserId,log_time_str,eventLog.code);
                                         inserted++;

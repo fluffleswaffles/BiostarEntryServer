@@ -58,6 +58,14 @@
                                 </div>
                             </div>
                         </div>
+                        <div class="fingerprints-section">
+                            <h4>Ключи</h4>
+                            <div id="cardsList">
+                                <div class="empty-state">
+                                    <p>Выберите пользователя чтобы увидеть ключи</p>
+                                </div>
+                            </div>
+                        </div>
                     </div>
                 </div>
             </div>
@@ -87,6 +95,10 @@
                 <button class="modal-close" id="scanModalClose" type="button" aria-label="Закрыть">×</button>
                 <div class="modal-image">
                     <img id="scanModalIllustration" src="assets/icons/bioentryp2.png" alt="Сканирование отпечатка" width="240" height="240" onerror="this.onerror=null;this.src='assets/icons/bioentryp2.png';">
+                </div>
+                <div class="scan-mode-tabs" id="scanModeTabs">
+                    <button class="scan-mode-tab active" data-scan-mode="fingerprints" type="button">Отпечатки</button>
+                    <button class="scan-mode-tab" data-scan-mode="cards" type="button">Ключи</button>
                 </div>
                 <div class="step-pill-row" id="scanProgressSteps">
                     <div class="step-pill active">Сканирование</div>

@@ -3,13 +3,16 @@ const state = {
     allUsers: [],
     selectedUserId: null,
     selectedUserFingers: null,
+    selectedUserCards: [],
     isLoading: false,
-    deptMap: {}, // карта отделов { cpt: { id, title, ... } }
+    deptMap: {},
     scanSteps: [],
     scanStep: 0,
     isScanning: false,
     syncVisible: false,
-    pendingUserId: null
+    pendingUserId: null,
+    activeScanMode: 'fingerprints',
+    pendingCardData: null
 };
 
 const $ = (sel) => document.querySelector(sel);
@@ -19,6 +22,7 @@ const deptTree = $('#deptTree');
 const userCardName = $('#userCardName');
 const userCardId = $('#userCardId');
 const fingerprintList = $('#fingerprintList');
+const cardsList = $('#cardsList');
 const btnScanFinger = $('#btnScanFinger');
 const btnSyncUsers = $('#btnSyncUsers');
 const btnDeleteUser = $('#btnDeleteUser');
@@ -36,9 +40,9 @@ const scanModalPrimaryBtn = $('#scanModalPrimaryBtn');
 const scanModalSecondaryBtn = $('#scanModalSecondaryBtn');
 const scanModalClose = $('#scanModalClose');
 const scanModalIllustration = $('#scanModalIllustration');
-const scanModalImageWrap = $('#scanModalImageWrap');
 const scanProgressSteps = $('#scanProgressSteps');
 const scanResultSummary = $('#scanResultSummary');
+const scanModeTabs = $$('.scan-mode-tab');
 
 $$('.tab-btn').forEach(btn => {
     btn.addEventListener('click', function() {
@@ -68,6 +72,7 @@ function setModalVisible(visible) {
 }
 
 function showToast(message, type = 'info') {
+    if (!toast) return;
     toast.textContent = message;
     toast.className = 'toast ' + type;
     void toast.offsetWidth;
@@ -83,13 +88,11 @@ async function checkPing() {
     try {
         const resp = await fetch(API_BASE + '/ping');
         if (resp.ok) {
-            const data = await resp.json();
             statusDot.className = 'status-dot online';
             statusText.textContent = 'Онлайн';
             return true;
-        } else {
-            throw new Error('HTTP ' + resp.status);
         }
+        throw new Error('HTTP ' + resp.status);
     } catch (e) {
         statusDot.className = 'status-dot offline';
         statusText.textContent = 'Офлайн';
@@ -112,11 +115,9 @@ async function loadAllUsers() {
 
         const usersData = data.data || {};
         const users = Array.isArray(usersData) ? usersData : Object.values(usersData);
-
         const depts = users.filter(item => item.is_group).sort((a, b) => a.id - b.id);
-        
-        state.deptMap = {};
 
+        state.deptMap = {};
         depts.forEach((dept, index) => {
             const cpt = String(index + 1);
             state.deptMap[cpt] = {
@@ -126,7 +127,7 @@ async function loadAllUsers() {
             };
         });
         state.allUsers = users;
-        
+
         renderDeptTree(state.allUsers);
 
         if (state.selectedUserId) {
@@ -134,9 +135,13 @@ async function loadAllUsers() {
             if (!stillExists) {
                 state.selectedUserId = null;
                 state.selectedUserFingers = null;
+                state.selectedUserCards = [];
                 clearUserCard();
             } else {
-                loadUserFingers(state.selectedUserId);
+                await Promise.all([
+                    loadUserFingers(state.selectedUserId),
+                    loadUserCards(state.selectedUserId)
+                ]);
             }
         }
 
@@ -144,13 +149,15 @@ async function loadAllUsers() {
     } catch (e) {
         console.error('loadAllUsers error:', e);
         showToast('Ошибка загрузки пользователей: ' + e.message, 'error');
-        deptTree.innerHTML = `
-            <div class="empty-state">
-                <div class="icon">×</div>
-                <p>Ошибка загрузки</p>
-                <button class="btn btn-small mt-10" onclick="loadAllUsers()">Повторить</button>
-            </div>
-        `;
+        if (deptTree) {
+            deptTree.innerHTML = `
+                <div class="empty-state">
+                    <div class="icon">×</div>
+                    <p>Ошибка загрузки</p>
+                    <button class="btn btn-small mt-10" onclick="loadAllUsers()">Повторить</button>
+                </div>
+            `;
+        }
     } finally {
         state.isLoading = false;
     }
@@ -161,19 +168,14 @@ function renderDeptTree(users) {
     const usersWithoutDept = [];
 
     users.forEach(user => {
-        if (user.is_group) {
-            return;
-        }
+        if (user.is_group) return;
 
         const cpt = user.cpt || 0;
-        
         if (cpt === 0) {
             usersWithoutDept.push(user);
         } else {
             const cptKey = String(cpt);
-            if (!groups[cptKey]) {
-                groups[cptKey] = [];
-            }
+            if (!groups[cptKey]) groups[cptKey] = [];
             groups[cptKey].push(user);
         }
     });
@@ -187,11 +189,13 @@ function renderDeptTree(users) {
     });
 
     if (sortedCpts.length === 0 && usersWithoutDept.length === 0) {
-        deptTree.innerHTML = `
-            <div class="empty-state">
-                <p>Нет пользователей</p>
-            </div>
-        `;
+        if (deptTree) {
+            deptTree.innerHTML = `
+                <div class="empty-state">
+                    <p>Нет пользователей</p>
+                </div>
+            `;
+        }
         return;
     }
 
@@ -213,9 +217,9 @@ function renderDeptTree(users) {
         sortedChildren.forEach(user => {
             const isSelected = state.selectedUserId === user.id;
             html += `
-                <div class="user-item ${isSelected ? 'selected' : ''}" 
-                        data-user-id="${user.id}"
-                        onclick="selectUser(${user.id})">
+                <div class="user-item ${isSelected ? 'selected' : ''}"
+                     data-user-id="${user.id}"
+                     onclick="selectUser(${user.id})">
                     <img src="assets/icons/user.png" alt="Пользователь" width="16" height="16" style="vertical-align:middle; margin-right:6px;"> ${user.title || 'Пользователь ' + user.id}
                 </div>
             `;
@@ -237,17 +241,19 @@ function renderDeptTree(users) {
         usersWithoutDept.forEach(user => {
             const isSelected = state.selectedUserId === user.id;
             html += `
-                <div class="user-item ${isSelected ? 'selected' : ''}" 
-                        data-user-id="${user.id}"
-                        onclick="selectUser(${user.id})">
+                <div class="user-item ${isSelected ? 'selected' : ''}"
+                     data-user-id="${user.id}"
+                     onclick="selectUser(${user.id})">
                     <img src="assets/icons/user.png" alt="Пользователь" width="16" height="16" style="vertical-align:middle; margin-right:6px;"> ${user.title || 'Пользователь ' + user.id}
                 </div>
             `;
         });
         html += `</div>`;
     }
-    
-    deptTree.innerHTML = html;
+
+    if (deptTree) {
+        deptTree.innerHTML = html;
+    }
 
     if (state.selectedUserId) {
         highlightSelectedUser(state.selectedUserId);
@@ -255,16 +261,20 @@ function renderDeptTree(users) {
 }
 
 window.selectUser = async function(userId) {
-    if (state.selectedUserId === userId && state.selectedUserFingers) {
+    if (state.selectedUserId === userId && state.selectedUserFingers && state.selectedUserCards) {
         return;
     }
 
     state.selectedUserId = userId;
     state.selectedUserFingers = null;
+    state.selectedUserCards = [];
 
     highlightSelectedUser(userId);
 
-    await loadUserFingers(userId);
+    await Promise.all([
+        loadUserFingers(userId),
+        loadUserCards(userId)
+    ]);
 };
 
 function highlightSelectedUser(userId) {
@@ -281,6 +291,7 @@ function highlightSelectedUser(userId) {
             if (deptEl) deptEl.classList.add('selected');
         }
     }
+
     const user = state.allUsers.find(u => u.id === userId);
     if (user) {
         userCardName.textContent = user.title || 'Пользователь ' + user.id;
@@ -301,15 +312,24 @@ function clearUserCard() {
     btnScanFinger.disabled = true;
     btnDeleteUser.disabled = true;
     setSyncButtonVisible(false);
-    fingerprintList.innerHTML = `
-        <div class="empty-state">
-            <p>Выберите пользователя, чтобы увидеть отпечатки</p>
-        </div>
-    `;
+    if (fingerprintList) {
+        fingerprintList.innerHTML = `
+            <div class="empty-state">
+                <p>Выберите пользователя, чтобы увидеть отпечатки</p>
+            </div>
+        `;
+    }
+    if (cardsList) {
+        cardsList.innerHTML = `
+            <div class="empty-state">
+                <p>Выберите пользователя, чтобы увидеть ключи</p>
+            </div>
+        `;
+    }
 }
 
 async function loadUserFingers(userId) {
-    if (!userId) return;
+    if (!userId || !fingerprintList) return;
 
     fingerprintList.innerHTML = `
         <div class="empty-state">
@@ -343,6 +363,7 @@ async function loadUserFingers(userId) {
 }
 
 function renderFingerprints(fingerData, userId) {
+    if (!fingerprintList) return;
     if (!fingerData || fingerData.length === 0) {
         fingerprintList.innerHTML = `
             <div class="empty-state">
@@ -390,19 +411,89 @@ function renderFingerprints(fingerData, userId) {
     fingerprintList.innerHTML = html;
 }
 
-window.deleteFingerprint = function(userId, fingerId) { //заглушка раз
+async function loadUserCards(userId) {
+    if (!userId || !cardsList) return;
+
+    cardsList.innerHTML = `
+        <div class="empty-state">
+            <div class="loader"></div>
+            <p>Загрузка..</p>
+        </div>
+    `;
+
+    try {
+        const resp = await fetch(API_BASE + '/enroll/loadCards?id=' + userId);
+        if (!resp.ok) throw new Error('HTTP ' + resp.status);
+
+        const data = await resp.json();
+        if (data.status !== 'success') {
+            throw new Error(data.message || 'Ошибка сервера');
+        }
+
+        const cardItems = Array.isArray(data.data) ? data.data : [];
+        state.selectedUserCards = cardItems;
+        renderCards(cardItems);
+    } catch (e) {
+        console.error('loadUserCards error:', e);
+        showToast('Ошибка загрузки ключей: ' + e.message, 'error');
+        cardsList.innerHTML = `
+            <div class="empty-state">
+                <div class="icon">×</div>
+                <p>Ошибка загрузки ключей</p>
+                <button class="btn btn-small mt-10" onclick="loadUserCards(${userId})">Повторить</button>
+            </div>
+        `;
+    }
+}
+
+function renderCards(cardItems) {
+    if (!cardsList) return;
+    if (!cardItems || cardItems.length === 0) {
+        cardsList.innerHTML = `
+            <div class="empty-state">
+                <p>У пользователя нет ключей</p>
+            </div>
+        `;
+        return;
+    }
+
+    const html = cardItems.map(card => {
+        const smartcardId = card.smartcard_id ?? card.user_card_id ?? '?';
+        const count = card.user_card_count ?? 0;
+        const header = card.smartcard_header || '—';
+        return `
+            <div class="card-item">
+                <div class="card-info">
+                    <span class="card-icon"><img src="assets/icons/keycard.png" alt="Ключ" width="20" height="20" style="vertical-align:middle;"></span>
+                    <span class="card-id">Ключ #${smartcardId}</span>
+                    <span class="card-detail">· Smartcard ID: ${smartcardId}</span>
+                    <span class="card-detail">· Ключей: ${count}</span>
+                    <span class="card-detail">· ${header}</span>
+                </div>
+            </div>
+        `;
+    }).join('');
+
+    cardsList.innerHTML = html;
+}
+
+window.deleteFingerprint = function(userId, fingerId) {
     showToast(`Удаление отпечатка #${fingerId} у пользователя ${userId}`, 'info');
 };
 
-btnDeleteUser.addEventListener('click', function() { //заглушка два
-    if (!state.selectedUserId) return;
-    if (!confirm('Удалить пользователя ID ' + state.selectedUserId + '?')) return;
-    showToast(`Удаление пользователя ${state.selectedUserId}`, 'info');
-});
+if (btnDeleteUser) {
+    btnDeleteUser.addEventListener('click', function() {
+        if (!state.selectedUserId) return;
+        if (!confirm('Удалить пользователя ID ' + state.selectedUserId + '?')) return;
+        showToast(`Удаление пользователя ${state.selectedUserId}`, 'info');
+    });
+}
 
 function setSyncButtonVisible(visible) {
     state.syncVisible = visible;
-    btnSyncUsers.style.display = visible ? 'inline-flex' : 'none';
+    if (btnSyncUsers) {
+        btnSyncUsers.style.display = visible ? 'inline-flex' : 'none';
+    }
 }
 
 function resolveAssetUrl(assetPath) {
@@ -424,12 +515,45 @@ function setScanModalIllustration(mode) {
     scanModalIllustration.setAttribute('loading', 'eager');
 }
 
+function updateScanModalForMode(mode = state.activeScanMode) {
+    const isCardMode = mode === 'cards';
+    scanModeTabs.forEach(tab => {
+        tab.classList.toggle('active', tab.dataset.scanMode === mode);
+    });
+
+    if (scanModalTitle) {
+        scanModalTitle.textContent = isCardMode ? 'Сканирование ключа' : 'Сканирование отпечатка';
+    }
+    if (scanModalMessage) {
+        scanModalMessage.textContent = isCardMode
+            ? 'Нажмите «Начать», чтобы считать карту'
+            : 'Подготовьтесь к первому приложению пальца';
+    }
+    if (scanModalHint) {
+        scanModalHint.textContent = isCardMode
+            ? 'Приложите карту к считывателю и дождитесь завершения'
+            : 'Задержите дыхание и приложите палец';
+    }
+    if (scanModalStatus) {
+        scanModalStatus.textContent = '';
+    }
+    if (scanModalPrimaryBtn) {
+        scanModalPrimaryBtn.textContent = 'Начать';
+    }
+    if (scanModalSecondaryBtn) {
+        scanModalSecondaryBtn.textContent = 'Отмена';
+    }
+    renderScanProgress(0);
+    renderScanSummary([]);
+    setScanModalIllustration('idle');
+}
+
 function renderScanProgress(stepCount) {
     if (!scanProgressSteps) return;
     const steps = [
         { label: 'Сканирование', done: stepCount >= 1, active: stepCount === 0 },
         { label: 'Сохранение', done: stepCount >= 2, active: stepCount === 1 },
-        { label: 'Синхронизация', done: stepCount >= 2, active: stepCount === 2 }
+        { label: 'Синхронизация', done: stepCount >= 3, active: stepCount === 2 }
     ];
 
     scanProgressSteps.innerHTML = steps.map(step => {
@@ -442,6 +566,33 @@ function renderScanProgress(stepCount) {
 
 function renderScanSummary(scanResults) {
     if (!scanResultSummary) return;
+    if (state.activeScanMode === 'cards') {
+        if (!state.pendingCardData) {
+            scanResultSummary.hidden = true;
+            scanResultSummary.innerHTML = '';
+            return;
+        }
+
+        const card = state.pendingCardData;
+        scanResultSummary.hidden = false;
+        scanResultSummary.innerHTML = `
+            <div class="scan-result-title">Ключ сохранён</div>
+            <div class="scan-result-item">
+                <span class="scan-result-label">Smartcard ID</span>
+                <span class="scan-result-score">${card.smartcard_id ?? 1}</span>
+            </div>
+            <div class="scan-result-item">
+                <span class="scan-result-label">Размер</span>
+                <span class="scan-result-score">${card.smartcard_data_size ?? 0} байт</span>
+            </div>
+            <div class="scan-result-item">
+                <span class="scan-result-label">Заголовок</span>
+                <span class="scan-result-score">${card.smartcard_header || '—'}</span>
+            </div>
+        `;
+        return;
+    }
+
     if (!Array.isArray(scanResults) || scanResults.length === 0) {
         scanResultSummary.hidden = true;
         scanResultSummary.innerHTML = '';
@@ -495,6 +646,7 @@ function resetScanModal() {
     state.scanStep = 0;
     state.isScanning = false;
     state.pendingUserId = null;
+    state.pendingCardData = null;
     setSyncButtonVisible(false);
     if (scanModalStatus) scanModalStatus.textContent = '';
     if (scanModalPrimaryBtn) {
@@ -502,33 +654,56 @@ function resetScanModal() {
         scanModalPrimaryBtn.textContent = 'Начать';
     }
     if (scanModalSecondaryBtn) scanModalSecondaryBtn.textContent = 'Отмена';
-    if (scanModalTitle) scanModalTitle.textContent = 'Сканирование отпечатка';
-    if (scanModalMessage) scanModalMessage.textContent = 'Подготовьтесь к первому приложению пальца';
-    if (scanModalHint) scanModalHint.textContent = 'Задержите дыхание и приложите палец';
-    setScanModalIllustration('idle');
-    renderScanProgress(0);
-    renderScanSummary([]);
+    updateScanModalForMode(state.activeScanMode);
 }
 
 async function saveAndSyncUserScans(userId) {
-    if (!userId || !Array.isArray(state.scanSteps) || state.scanSteps.length === 0) {
-        showToast('Сначала выполните два скана', 'info');
+    const isCardMode = state.activeScanMode === 'cards';
+
+    if (!userId) {
+        showToast('Сначала выберите пользователя', 'info');
+        return false;
+    }
+
+    if (isCardMode) {
+        if (!state.pendingCardData) {
+            showToast('Сначала выполните сканирование ключа', 'info');
+            return false;
+        }
+    } else if (!Array.isArray(state.scanSteps) || state.scanSteps.length === 0) {
+        showToast('Сначала выполните сканирование отпечатка', 'info');
         return false;
     }
 
     if (scanModalStatus) scanModalStatus.textContent = 'Сохранение...';
-    if (scanModalMessage) scanModalMessage.textContent = 'Сохраняем отпечатки и отправляем их на устройство';
+    if (scanModalMessage) scanModalMessage.textContent = isCardMode
+        ? 'Сохраняем ключ и отправляем его на устройство'
+        : 'Сохраняем отпечатки и отправляем их на устройство';
     if (scanModalHint) scanModalHint.textContent = 'Пожалуйста, подождите';
     renderScanProgress(2);
 
     try {
+        const body = isCardMode
+            ? {
+                userId,
+                cards: [{
+                    id_user: String(userId),
+                    smartcard_id: state.pendingCardData.smartcard_id ?? 1,
+                    smartcard_type: state.pendingCardData.smartcard_type ?? 1,
+                    smartcard_header: state.pendingCardData.smartcard_header ?? '',
+                    smartcard_data_size: state.pendingCardData.smartcard_data_size ?? 0,
+                    smartcard_data: state.pendingCardData.smartcard_data ?? ''
+                }]
+            }
+            : {
+                userId,
+                scans: buildScanPayloads(state.scanSteps)
+            };
+
         const saveResp = await fetch(API_BASE + '/enroll/scanToDb', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-                userId,
-                scans: buildScanPayloads(state.scanSteps)
-            })
+            body: JSON.stringify(body)
         });
         if (!saveResp.ok) {
             const errorBody = await saveResp.json().catch(() => ({}));
@@ -542,13 +717,19 @@ async function saveAndSyncUserScans(userId) {
         }
 
         state.scanSteps = [];
+        state.pendingCardData = null;
         setSyncButtonVisible(false);
         renderScanProgress(3);
         if (scanModalStatus) scanModalStatus.textContent = 'Сохранение завершено';
-        if (scanModalMessage) scanModalMessage.textContent = 'Данные успешно сохранены и отправлены на устройство';
+        if (scanModalMessage) scanModalMessage.textContent = isCardMode
+            ? 'Ключ сохранён и отправлен на устройство'
+            : 'Данные успешно сохранены и отправлены на устройство';
         if (scanModalHint) scanModalHint.textContent = 'Можете закрыть окно';
-        showToast('Сохранение и синхронизация запущены', 'success');
-        await loadAllUsers();
+        showToast(isCardMode ? 'Ключ сохранён и синхронизирован' : 'Сохранение и синхронизация запущены', 'success');
+        await Promise.all([
+            loadUserFingers(userId),
+            loadUserCards(userId)
+        ]);
         return true;
     } catch (e) {
         console.error('saveAndSyncUserScans error:', e);
@@ -580,12 +761,53 @@ async function runScanStep() {
 
     state.isScanning = true;
     state.pendingUserId = userId;
-    scanModalPrimaryBtn.disabled = true;
-    scanModalSecondaryBtn.disabled = true;
-    scanModalStatus.textContent = 'Сканирование';
+    if (scanModalPrimaryBtn) scanModalPrimaryBtn.disabled = true;
+    if (scanModalSecondaryBtn) scanModalSecondaryBtn.disabled = true;
+    if (scanModalStatus) scanModalStatus.textContent = 'Сканирование';
     setScanModalIllustration('scanning');
 
     try {
+        if (state.activeScanMode === 'cards') {
+            scanModalMessage.textContent = 'Приложите карту к считывателю';
+            scanModalHint.textContent = 'Подождите завершения и не убирайте карту';
+
+            const resp = await fetch(API_BASE + '/enroll/scanNewCard?id=' + userId, { method: 'POST' });
+            if (!resp.ok) {
+                const errorBody = await resp.json().catch(() => ({}));
+                throw new Error(errorBody.message || errorBody.error || 'Ошибка сканирования карты');
+            }
+
+            const data = await resp.json();
+            if (data.status !== 'success') {
+                throw new Error(data.message || 'Ошибка сканирования карты');
+            }
+
+            state.pendingCardData = {
+                id_user: data.id_user,
+                smartcard_id: 1,
+                smartcard_type: data.smartcard_type ?? 1,
+                smartcard_header: data.smartcard_header ?? '',
+                smartcard_data_size: data.smartcard_data_size ?? 0,
+                smartcard_data: data.smartcard_data ?? ''
+            };
+            setScanModalIllustration('idle');
+            renderScanProgress(1);
+            renderScanSummary([]);
+            setSyncButtonVisible(true);
+            if (scanModalStatus) scanModalStatus.textContent = 'Карта считана';
+            if (scanModalMessage) scanModalMessage.textContent = 'Карта готова к сохранению';
+            if (scanModalHint) scanModalHint.textContent = 'Нажмите «Продолжить», чтобы сохранить и синхронизировать';
+            if (scanModalPrimaryBtn) {
+                scanModalPrimaryBtn.textContent = 'Продолжить';
+                scanModalPrimaryBtn.disabled = false;
+            }
+            if (scanModalSecondaryBtn) scanModalSecondaryBtn.disabled = false;
+            renderScanSummary([]);
+            renderScanSummary([]);
+            showToast('Карта считана', 'success');
+            return;
+        }
+
         scanModalMessage.textContent = 'Приложите палец к сенсору';
         scanModalHint.textContent = 'Следуйте подсказкам и держите палец ровно';
 
@@ -606,23 +828,29 @@ async function runScanStep() {
         renderScanProgress(1);
         renderScanSummary(state.scanSteps);
         setSyncButtonVisible(true);
-        scanModalStatus.textContent = 'Сканирование завершено';
-        scanModalMessage.textContent = 'Оба отпечатка получены. Их можно сохранить и синхронизировать';
-        scanModalHint.textContent = 'Нажмите Сохранить, чтобы отправить данные';
-        scanModalPrimaryBtn.textContent = 'Сохранить';
-        scanModalPrimaryBtn.disabled = false;
-        scanModalSecondaryBtn.disabled = false;
+        if (scanModalStatus) scanModalStatus.textContent = 'Сканирование завершено';
+        if (scanModalMessage) scanModalMessage.textContent = 'Оба отпечатка получены. Их можно сохранить и синхронизировать';
+        if (scanModalHint) scanModalHint.textContent = 'Нажмите Сохранить, чтобы отправить данные';
+        if (scanModalPrimaryBtn) {
+            scanModalPrimaryBtn.textContent = 'Сохранить';
+            scanModalPrimaryBtn.disabled = false;
+        }
+        if (scanModalSecondaryBtn) scanModalSecondaryBtn.disabled = false;
         showToast('Сканирование завершено', 'success');
         await loadUserFingers(userId);
     } catch (e) {
         console.error('runScanStep error:', e);
         setScanModalIllustration('idle');
-        scanModalStatus.textContent = e.message;
-        scanModalMessage.textContent = 'Не удалось завершить сканирование.';
-        scanModalHint.textContent = 'Попробуйте ещё раз, задержав дыхание и правильно приложив палец';
-        scanModalPrimaryBtn.textContent = 'Повторить';
-        scanModalPrimaryBtn.disabled = false;
-        scanModalSecondaryBtn.disabled = false;
+        if (scanModalStatus) scanModalStatus.textContent = e.message;
+        if (scanModalMessage) scanModalMessage.textContent = 'Не удалось завершить сканирование.';
+        if (scanModalHint) scanModalHint.textContent = state.activeScanMode === 'cards'
+            ? 'Попробуйте ещё раз, правильно приложив карту'
+            : 'Попробуйте ещё раз, задержав дыхание и правильно приложив палец';
+        if (scanModalPrimaryBtn) {
+            scanModalPrimaryBtn.textContent = 'Повторить';
+            scanModalPrimaryBtn.disabled = false;
+        }
+        if (scanModalSecondaryBtn) scanModalSecondaryBtn.disabled = false;
         showToast('Ошибка сканирования: ' + e.message, 'error');
     } finally {
         state.isScanning = false;
@@ -650,10 +878,18 @@ document.addEventListener('keydown', function(event) {
     }
 });
 
+scanModeTabs.forEach(tab => {
+    tab.addEventListener('click', function() {
+        state.activeScanMode = this.dataset.scanMode || 'fingerprints';
+        updateScanModalForMode(state.activeScanMode);
+    });
+});
+
 if (scanModalPrimaryBtn) {
     scanModalPrimaryBtn.addEventListener('click', async function() {
         if (scanModal && scanModal.hidden) return;
-        if (scanModalPrimaryBtn.textContent === 'Сохранить') {
+        const actionText = scanModalPrimaryBtn.textContent;
+        if (actionText === 'Сохранить' || actionText === 'Продолжить') {
             const userId = Number(scanModal.dataset.userId || state.selectedUserId);
             scanModalPrimaryBtn.disabled = true;
             scanModalSecondaryBtn.disabled = true;
@@ -695,17 +931,17 @@ if (btnSyncUsers) {
 }
 
 if (btnDeleteUnused) {
-    btnDeleteUnused.addEventListener('click', function() { //заглушка четыре
-    if (!confirm('Удалить всех неиспользуемых пользователей с устройства?')) return;
-    showToast(`Удаление неиспользуемых пользователей`, 'info');
-});
+    btnDeleteUnused.addEventListener('click', function() {
+        if (!confirm('Удалить всех неиспользуемых пользователей с устройства?')) return;
+        showToast('Удаление неиспользуемых пользователей', 'info');
+    });
 }
 
 if (btnPing) {
     btnPing.addEventListener('click', async function() {
-    const ok = await checkPing();
-    showToast(ok ? 'Сервер онлайн' : 'Сервер оффлайн', ok ? 'success' : 'error');
-});
+        const ok = await checkPing();
+        showToast(ok ? 'Сервер онлайн' : 'Сервер оффлайн', ok ? 'success' : 'error');
+    });
 }
 
 async function init() {
@@ -715,11 +951,9 @@ async function init() {
     const params = new URLSearchParams(window.location.search);
     const userIdParam = params.get('user');
     if (userIdParam) {
-        const userId = parseInt(userIdParam);
-        if (!isNaN(userId)) {
-            if (state.allUsers.some(u => u.id === userId)) {
-                selectUser(userId);
-            }
+        const userId = parseInt(userIdParam, 10);
+        if (!isNaN(userId) && state.allUsers.some(u => u.id === userId)) {
+            selectUser(userId);
         }
     }
 
