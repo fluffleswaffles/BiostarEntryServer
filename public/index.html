@@ -9,7 +9,7 @@
     <body>
         <div class="main-container">
             <div class="header">
-                <h1><img src="assets/logo.png" alt="Логотип" width="32" height="32" style="vertical-align:middle; margin-right:8px;"> Контроллер биометрии</h1>
+                <h1><img src="assets/logo.webp" alt="Логотип" width="32" height="32" style="vertical-align:middle; margin-right:8px;"> Контроллер биометрии</h1>
                 <div class="status-badge">
                     <span class="status-dot" id="statusDot"></span>
                     <span class="status-text" id="statusText">Загрузка...</span>
@@ -17,8 +17,8 @@
             </div>
 
             <div class="tabs">
-                <button class="tab-btn active" data-tab="users"><img src="assets/icons/user-group.png" alt="Пользователи" width="20" height="20" style="vertical-align:middle; margin-right:6px;"> Пользователи</button>
-                <button class="tab-btn" data-tab="device"><img src="assets/icons/gear.png" alt="Настройки" width="20" height="20" style="vertical-align:middle; margin-right:6px;"> Работа с устройством</button>
+                <button class="tab-btn active" data-tab="users"><img src="assets/icons/user-group.webp" alt="Пользователи" width="20" height="20" style="vertical-align:middle; margin-right:6px;"> Пользователи</button>
+                <button class="tab-btn" data-tab="device"><img src="assets/icons/gear.webp" alt="Настройки" width="20" height="20" style="vertical-align:middle; margin-right:6px;"> Работа с устройством</button>
             </div>
 
             <div class="tab-content active" id="tab-users">
@@ -27,7 +27,7 @@
                         <h3>Отделы</h3>
                         <div id="deptTree">
                             <div class="empty-state">
-                                <div class="icon"><img src="assets/icons/folder.png" alt="Папка" width="48" height="48"></div>
+                                <div class="icon"><img src="assets/icons/folder.webp" alt="Папка" width="48" height="48"></div>
                                 <p>...</p>
                             </div>
                         </div>
@@ -40,13 +40,13 @@
                             </div>
                             <div class="user-actions">
                                 <button class="btn btn-success btn-small" id="btnScanFinger" disabled>
-                                    <img src="assets/icons/scan.png" alt="Сканировать" width="16" height="16" style="vertical-align:middle; margin-right:4px;"> Сканировать
+                                    <img src="assets/icons/scan.webp" alt="Сканировать" width="16" height="16" style="vertical-align:middle; margin-right:4px;"> Сканировать
                                 </button>
                                 <button class="btn btn-primary btn-small" id="btnSyncUsers" style="display:none;">
-                                    <img src="assets/icons/gear.png" alt="Синхронизировать" width="16" height="16" style="vertical-align:middle; margin-right:4px;"> Синхронизировать
+                                    <img src="assets/icons/gear.webp" alt="Синхронизировать" width="16" height="16" style="vertical-align:middle; margin-right:4px;"> Синхронизировать
                                 </button>
                                 <button class="btn btn-danger btn-small" id="btnDeleteUser" disabled>
-                                    <img src="assets/icons/trash.png" alt="Удалить" width="16" height="16" style="vertical-align:middle; margin-right:4px;"> Удалить
+                                    <img src="assets/icons/trash.webp" alt="Удалить" width="16" height="16" style="vertical-align:middle; margin-right:4px;"> Удалить
                                 </button>
                             </div>
                         </div>
@@ -72,14 +72,14 @@
             <div class="tab-content" id="tab-device">
                 <div class="device-controls">
                     <div class="device-control-group">
-                        <h3><img src="assets/icons/trash.png" alt="Очистка" width="24" height="24" style="vertical-align:middle; margin-right:8px;"> Очистка устройства</h3>
+                        <h3><img src="assets/icons/trash.webp" alt="Очистка" width="24" height="24" style="vertical-align:middle; margin-right:8px;"> Очистка устройства</h3>
                         <p class="desc">Удаляет всех пользователей с устройства, которых нет в базе данных</p>
                         <div class="btn-group">
                             <button class="btn btn-danger" id="btnDeleteUnused">Удалить неиспользуемых</button>
                         </div>
                     </div>
                     <div class="device-control-group">
-                        <h3><img src="assets/icons/info.png" alt="Информация" width="24" height="24" style="vertical-align:middle; margin-right:8px;"> Информация</h3>
+                        <h3><img src="assets/icons/info.webp" alt="Информация" width="24" height="24" style="vertical-align:middle; margin-right:8px;"> Информация</h3>
                         <p class="desc">Статус подключения к серверу</p>
                         <div class="btn-group">
                             <button class="btn" id="btnPing">Проверить статус</button>
@@ -94,7 +94,7 @@
             <div class="modal-card">
                 <button class="modal-close" id="scanModalClose" type="button" aria-label="Закрыть">×</button>
                 <div class="modal-image">
-                    <img id="scanModalIllustration" src="assets/icons/bioentryp2.png" alt="Сканирование отпечатка" width="240" height="240" onerror="this.onerror=null;this.src='assets/icons/bioentryp2.png';">
+                    <img id="scanModalIllustration" src="assets/icons/bioentryp2.webp" alt="Сканирование отпечатка" width="240" height="240" onerror="this.onerror=null;this.src='assets/icons/bioentryp2.webp';">
                 </div>
                 <div class="scan-mode-tabs" id="scanModeTabs">
                     <button class="scan-mode-tab active" data-scan-mode="fingerprints" type="button">Отпечатки</button>

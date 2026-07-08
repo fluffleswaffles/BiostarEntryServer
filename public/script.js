@@ -206,7 +206,7 @@ function renderDeptTree(users) {
 
         html += `
             <div class="dept-item" data-dept="${cpt}">
-                <span class="icon"><img src="assets/icons/folder.png" alt="Папка" width="20" height="20" style="vertical-align:middle;"></span>
+                <span class="icon"><img src="assets/icons/folder.webp" alt="Папка" width="20" height="20" style="vertical-align:middle;"></span>
                 ${deptTitle}
                 <span class="count">${childCount}</span>
             </div>
@@ -220,7 +220,7 @@ function renderDeptTree(users) {
                 <div class="user-item ${isSelected ? 'selected' : ''}"
                      data-user-id="${user.id}"
                      onclick="selectUser(${user.id})">
-                    <img src="assets/icons/user.png" alt="Пользователь" width="16" height="16" style="vertical-align:middle; margin-right:6px;"> ${user.title || 'Пользователь ' + user.id}
+                    <img src="assets/icons/user.webp" alt="Пользователь" width="16" height="16" style="vertical-align:middle; margin-right:6px;"> ${user.title || 'Пользователь ' + user.id}
                 </div>
             `;
         });
@@ -231,7 +231,7 @@ function renderDeptTree(users) {
     if (usersWithoutDept.length > 0) {
         html += `
             <div class="dept-item" data-dept="0">
-                <span class="icon"><img src="assets/icons/folder.png" alt="Папка" width="20" height="20" style="vertical-align:middle;"></span>
+                <span class="icon"><img src="assets/icons/folder.webp" alt="Папка" width="20" height="20" style="vertical-align:middle;"></span>
                 Без отдела
                 <span class="count">${usersWithoutDept.length}</span>
             </div>
@@ -244,7 +244,7 @@ function renderDeptTree(users) {
                 <div class="user-item ${isSelected ? 'selected' : ''}"
                      data-user-id="${user.id}"
                      onclick="selectUser(${user.id})">
-                    <img src="assets/icons/user.png" alt="Пользователь" width="16" height="16" style="vertical-align:middle; margin-right:6px;"> ${user.title || 'Пользователь ' + user.id}
+                    <img src="assets/icons/user.webp" alt="Пользователь" width="16" height="16" style="vertical-align:middle; margin-right:6px;"> ${user.title || 'Пользователь ' + user.id}
                 </div>
             `;
         });
@@ -390,14 +390,14 @@ function renderFingerprints(fingerData, userId) {
         html += `
             <div class="fingerprint-item">
                 <div class="fingerprint-info">
-                    <span class="finger-icon"><img src="assets/icons/fingerprint.png" alt="Отпечаток" width="20" height="20" style="vertical-align:middle;"></span>
+                    <span class="finger-icon"><img src="assets/icons/fingerprint.webp" alt="Отпечаток" width="20" height="20" style="vertical-align:middle;"></span>
                     <span class="finger-id">Палец #${fingerId}</span>
                     ${hasFp1 ? '<span class="finger-detail">· Шаблон 1 ✓</span>' : '<span class="finger-detail">· Шаблон 1 ×</span>'}
                     ${hasFp2 ? '<span class="finger-detail">· Шаблон 2 ✓</span>' : '<span class="finger-detail">· Шаблон 2 ×</span>'}
                 </div>
                 <div class="fingerprint-actions">
                     <button class="btn btn-danger btn-small" onclick="deleteFingerprint(${userId}, ${fingerId})">
-                        <img src="assets/icons/trash.png" alt="Удалить" width="16" height="16" style="vertical-align:middle;">
+                        <img src="assets/icons/trash.webp" alt="Удалить" width="16" height="16" style="vertical-align:middle;">
                     </button>
                 </div>
             </div>
@@ -464,7 +464,7 @@ function renderCards(cardItems) {
         return `
             <div class="card-item">
                 <div class="card-info">
-                    <span class="card-icon"><img src="assets/icons/keycard.png" alt="Ключ" width="20" height="20" style="vertical-align:middle;"></span>
+                    <span class="card-icon"><img src="assets/icons/keycard.webp" alt="Ключ" width="20" height="20" style="vertical-align:middle;"></span>
                     <span class="card-id">Ключ #${smartcardId}</span>
                     <span class="card-detail">· Smartcard ID: ${smartcardId}</span>
                     <span class="card-detail">· Ключей: ${count}</span>
@@ -509,7 +509,7 @@ function setScanModalIllustration(mode) {
 
     const assetPath = mode === 'scanning'
         ? 'assets/icons/bioentryp2-greenblink.gif'
-        : 'assets/icons/bioentryp2.png';
+        : 'assets/icons/bioentryp2.webp';
 
     scanModalIllustration.setAttribute('src', resolveAssetUrl(assetPath));
     scanModalIllustration.setAttribute('loading', 'eager');
