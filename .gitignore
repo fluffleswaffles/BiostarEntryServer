@@ -2,6 +2,6 @@ include/
 lib/
 bin/
 .vscode/
-public/assets/logo.png
+public/assets/logo.webp
 build
 uploads
