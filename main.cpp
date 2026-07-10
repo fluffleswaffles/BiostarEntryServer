@@ -1667,7 +1667,9 @@ Task<> fetchBioStarData(){
                                                 continue;
                                             }
 
-                                            txn.exec_prepared("insert_attendance",deviceId,eventLog.id,parsedUserId,log_time_str,eventLog.code);
+                                            uint32_t eventCode=eventLog.code;
+                                            if(eventCode == 4102){eventCode = 4865;printf("event id=%d: replaced code 4102 with 4865\n", eventLog.id);}
+                                            txn.exec_prepared("insert_attendance",deviceId,eventLog.id,parsedUserId,log_time_str,eventCode);
                                             inserted++;
                                         }
                                         txn.commit();
