@@ -32,6 +32,55 @@ BS2SimpleDeviceInfo deviceInfo;
 binary_semaphore bioStarSemaphore(1);
 binary_semaphore deviceUsedSemaphore(1);
 
+//raii helper guards bc optimization
+struct SemaphoreGuard{
+    binary_semaphore& sem;
+    bool owns;
+    explicit SemaphoreGuard(binary_semaphore& s):sem(s),owns(true){sem.acquire();}
+    ~SemaphoreGuard(){if(owns){sem.release();}}
+    void release(){if(owns){sem.release();owns=false;}}
+    explicit operator bool() const{return owns;}
+    SemaphoreGuard(const SemaphoreGuard&)=delete;
+    SemaphoreGuard& operator=(const SemaphoreGuard&)=delete;
+};
+
+struct SemaphoreTryGuard{
+    binary_semaphore& sem;
+    bool owns;
+    explicit SemaphoreTryGuard(binary_semaphore& s):sem(s),owns(s.try_acquire()){}
+    ~SemaphoreTryGuard(){if(owns){sem.release();}}
+    explicit operator bool() const{return owns;}
+    SemaphoreTryGuard(const SemaphoreTryGuard&) = delete;
+    SemaphoreTryGuard& operator=(const SemaphoreTryGuard&) = delete;
+};
+
+struct BS2ObjectGuard {
+    void* obj;
+    BS2ObjectGuard():obj(nullptr) {}
+    template<typename T>
+    explicit BS2ObjectGuard(T* o) : obj(static_cast<void*>(o)) {}
+    ~BS2ObjectGuard(){ if(obj){ BS2_ReleaseObject(obj); } }
+    template<typename T>
+    void reset(T* o){if(obj){BS2_ReleaseObject(obj);}obj=static_cast<void*>(o);}
+    void* release(){ void* tmp=obj; obj=nullptr; return tmp; }
+    BS2ObjectGuard(const BS2ObjectGuard&) = delete;
+    BS2ObjectGuard& operator=(const BS2ObjectGuard&) = delete;
+};
+
+struct CStringGuard {
+    char* ptr;
+    explicit CStringGuard(char* p = nullptr) : ptr(p) {}
+    ~CStringGuard(){ if(ptr){ free(ptr); } }
+    CStringGuard(CStringGuard&& other) noexcept : ptr(other.ptr) { other.ptr = nullptr; }
+    CStringGuard& operator=(CStringGuard&& other) noexcept{if(this != &other){if(ptr){free(ptr);}ptr=other.ptr;other.ptr=nullptr;}return *this;}
+    char* get() const{return ptr;}
+    char* release(){char* tmp=ptr; ptr=nullptr; return tmp;}
+    explicit operator bool() const{return ptr!=nullptr;}
+    CStringGuard(const CStringGuard&)=delete;
+    CStringGuard& operator=(const CStringGuard&)=delete;
+};
+
+
 struct UserBioInfo {
     long id_user;
     int num_fingers;
@@ -332,41 +381,34 @@ bool userListComparable(std::vector<UserBioInfo>& databaseUsers,std::vector<User
             databaseUsers.push_back(info);
         }
     
-        bioStarSemaphore.acquire();
+        SemaphoreGuard bioGuard(bioStarSemaphore);
 
-        try{
-            char* uidListObj=nullptr;
-            uint32_t numUid=0;
-            int getUserResult=BS2_GetUserList(context, deviceId, &uidListObj, &numUid, nullptr);
+        char* uidListObj=nullptr;
+        uint32_t numUid=0;
+        int getUserResult=BS2_GetUserList(context, deviceId, &uidListObj, &numUid, nullptr);
+        
+        if(getUserResult==BS_SDK_SUCCESS && numUid > 0){
+            BS2ObjectGuard uidGuard(uidListObj);
+            vector<BS2UserBlob> userBlobs(numUid);
+            for(auto& blob:userBlobs){memset(&blob, 0, sizeof(BS2UserBlob));}
+            getUserResult=BS2_GetUserInfos(context, deviceId, uidListObj, numUid, userBlobs.data());
             
-            if(getUserResult==BS_SDK_SUCCESS && numUid > 0){
-                vector<BS2UserBlob> userBlobs(numUid);
-                for(auto& blob:userBlobs){memset(&blob, 0, sizeof(BS2UserBlob));}
-                getUserResult=BS2_GetUserInfos(context, deviceId, uidListObj, numUid, userBlobs.data());
-                
-                if(getUserResult==BS_SDK_SUCCESS){
-                    for(uint32_t i=0; i<numUid; i++){
-                        UserBioInfo info;
-                        string rawUid(userBlobs[i].user.userID);
-                        try{info.id_user = stol(rawUid);}
-                        catch(...){info.id_user = -1;}
-                        info.num_fingers = static_cast<int>(userBlobs[i].user.numFingers);
-                        deviceUsers.push_back(info);
-                    }
-                } 
-                else{
-                    errorMessage="failed to get user info from device";
-                    if(uidListObj != nullptr){BS2_ReleaseObject(uidListObj);}
-                    bioStarSemaphore.release();
-                    return false;
+            if(getUserResult==BS_SDK_SUCCESS){
+                for(uint32_t i=0; i<numUid; i++){
+                    UserBioInfo info;
+                    string rawUid(userBlobs[i].user.userID);
+                    try{info.id_user = stol(rawUid);}
+                    catch(...){info.id_user = -1;}
+                    info.num_fingers = static_cast<int>(userBlobs[i].user.numFingers);
+                    deviceUsers.push_back(info);
                 }
-                if(uidListObj != nullptr){BS2_ReleaseObject(uidListObj);}
+            } 
+            else{
+                errorMessage="failed to get user info from device";
+                return false;
             }
         }
-        catch(...){bioStarSemaphore.release();throw;}
         
-        
-        bioStarSemaphore.release();
         return true;
     }
     catch (const std::exception& e){
@@ -432,8 +474,12 @@ vector<UserUploadResult> UploadUsers(vector<User> bioUsers){
         userBlob[0].user_photo.size=0;
         fill_n(userBlob[0].user_photo.data, BS2_USER_PHOTO_SIZE, 0);//no photos
         fill_n(userBlob[0].pin, BS2_PIN_HASH_SIZE, 0); // no pins
+        unique_ptr<BS2CSNCard[]> cardObjsGuard;
+        unique_ptr<BS2Fingerprint[]> fingerObjsGuard;
+
         if(validCardCount>0){
-            userBlob[0].cardObjs=new BS2CSNCard[validCardCount];
+            cardObjsGuard=make_unique<BS2CSNCard[]>(validCardCount);
+            userBlob[0].cardObjs=cardObjsGuard.get();
             for(size_t c=0;c<validCardCount;c++){
                 const UserCard& uc=bioUser.userCards[c];
                 BS2CSNCard& csn=userBlob[0].cardObjs[c];
@@ -449,7 +495,8 @@ vector<UserUploadResult> UploadUsers(vector<User> bioUsers){
         fill_n(userBlob[0].accessGroupId, BS2_MAX_ACCESS_GROUP_PER_USER, 0); //no access groups
 
         if(user.numFingers>0){
-            userBlob[0].fingerObjs=new BS2Fingerprint[validFingerCount];
+            fingerObjsGuard=make_unique<BS2Fingerprint[]>(validFingerCount);
+            userBlob[0].fingerObjs=fingerObjsGuard.get();
             BS2Fingerprint* currFingerObjs=userBlob[0].fingerObjs;
             size_t written=0;
             for(const auto& ufp : bioUser.userFingersPrint){
@@ -475,10 +522,6 @@ vector<UserUploadResult> UploadUsers(vector<User> bioUsers){
         int enrollResult=BS2_EnrolUser(context,deviceId,userBlob,1,1);
         printf("enroll result = %d\n",enrollResult);
 
-        // cleanup
-        if(userBlob[0].cardObjs!=nullptr){delete[] userBlob[0].cardObjs;}
-        if(userBlob[0].fingerObjs!=nullptr){delete[] userBlob[0].fingerObjs;}
-        if(userBlob[0].faceObjs!=nullptr){delete[] userBlob[0].faceObjs;}
 
         bool cardsOk=true; //stays true when there's nothing to do
         if(enrollResult==BS_SDK_SUCCESS && deviceInfo.cardSupported && !bioUser.userCards.empty()){
@@ -488,7 +531,8 @@ vector<UserUploadResult> UploadUsers(vector<User> bioUsers){
             memset(&cardBlob, 0, sizeof(BS2UserBlob));
             cardBlob.user=user;
             cardBlob.user.numCards=static_cast<unsigned char>(cardCount);
-            cardBlob.cardObjs=new BS2CSNCard[cardCount];
+            auto cardBlobObjsGuard=make_unique<BS2CSNCard[]>(cardCount);
+            cardBlob.cardObjs=cardBlobObjsGuard.get();
 
             for(size_t c=0;c<cardCount;c++){
                 const UserCard& uc=bioUser.userCards[c];
@@ -505,7 +549,6 @@ vector<UserUploadResult> UploadUsers(vector<User> bioUsers){
             printf("card partial update result: %d\n", cardUpdateResult);
             cardsOk=(cardUpdateResult==BS_SDK_SUCCESS);
 
-            delete[] cardBlob.cardObjs;
         }
 
         (enrollResult==BS_SDK_SUCCESS && cardsOk) ? uur.emplace_back(bioUser.userId,1) : uur.emplace_back(bioUser.userId,0);
@@ -611,10 +654,8 @@ class UserCtrl : public HttpController<UserCtrl> {
         }
 
         void syncHandler(const HttpRequestPtr &req, function<void(const HttpResponsePtr &)> &&callback){
-            bioStarSemaphore.acquire();
             auto allParam = req->getParameter("all");
             if(allParam.empty()){
-                bioStarSemaphore.release();
                 Value json;
                 json["error"] = "missing parameters";
                 json["code"] = 400;
@@ -627,34 +668,34 @@ class UserCtrl : public HttpController<UserCtrl> {
             vector<User> bioUsers;
             bool allCheck;
             istringstream(allParam)>>boolalpha>>allCheck;
-            if(!getUsersToUpload(bioUsers,allCheck)){
-                Value json;
-                json["status"]="success";
-                json["message"]="no users to sync";
-                json["code"]=200;
-                auto resp=HttpResponse::newHttpJsonResponse(json);
-                resp->setStatusCode(k200OK);
-                callback(resp);
-                bioStarSemaphore.release();
-                return;
-            }
 
             vector<UserUploadResult> uploadResult;
-            
-            try{uploadResult=UploadUsers(bioUsers);}
-            catch(const exception& e){
-                Value json;
-                json["status"]="error";
-                json["message"]=e.what();
-                json["code"]=500;
-                auto resp=HttpResponse::newHttpJsonResponse(json);
-                resp->setStatusCode(k500InternalServerError);
-                callback(resp);
-                bioStarSemaphore.release();
-                return;
-            }
+            {
+                SemaphoreGuard guard(bioStarSemaphore);
 
-            bioStarSemaphore.release();
+                if(!getUsersToUpload(bioUsers,allCheck)){
+                    Value json;
+                    json["status"]="success";
+                    json["message"]="no users to sync";
+                    json["code"]=200;
+                    auto resp=HttpResponse::newHttpJsonResponse(json);
+                    resp->setStatusCode(k200OK);
+                    callback(resp);
+                    return;
+                }
+
+                try{uploadResult=UploadUsers(bioUsers);}
+                catch(const exception& e){
+                    Value json;
+                    json["status"]="error";
+                    json["message"]=e.what();
+                    json["code"]=500;
+                    auto resp=HttpResponse::newHttpJsonResponse(json);
+                    resp->setStatusCode(k500InternalServerError);
+                    callback(resp);
+                    return;
+                }
+            }
 
             if(uploadResult.size()==0||uploadResult.empty()){
                 Value json;
@@ -699,17 +740,13 @@ class UserCtrl : public HttpController<UserCtrl> {
         }
 
         void deleteUnusedUsers(const HttpRequestPtr &req, function<void(const HttpResponsePtr &)> &&callback){
-            bioStarSemaphore.acquire();
-            try{                
+            try{
                 vector<UserBioInfo>databaseUsers;
                 vector<UserBioInfo>deviceUsers;
                 string errorMessage;
 
-                bioStarSemaphore.release();
                 bool success = userListComparable(databaseUsers, deviceUsers, errorMessage);
-                bioStarSemaphore.acquire();
                 if(!success){
-                    bioStarSemaphore.release();
                     Value json;
                     json["error"] = "failed to get user lists";
                     json["message"] = errorMessage;
@@ -727,13 +764,14 @@ class UserCtrl : public HttpController<UserCtrl> {
 
                 int deletedCount=0;
                 vector<string>failedDeletions;
-                for(const auto& userIdStr:usersToDelete){
-                    int deleteUser=BS2_RemoveUser(context, deviceId, const_cast<char*>(userIdStr.c_str()), static_cast<uint32_t>(1));
-                    if(deleteUser==BS_SDK_SUCCESS){deletedCount++;}
-                    else{failedDeletions.push_back(userIdStr+" error: "+to_string(deleteUser));}
+                {
+                    SemaphoreGuard guard(bioStarSemaphore);
+                    for(const auto& userIdStr:usersToDelete){
+                        int deleteUser=BS2_RemoveUser(context, deviceId, const_cast<char*>(userIdStr.c_str()), static_cast<uint32_t>(1));
+                        if(deleteUser==BS_SDK_SUCCESS){deletedCount++;}
+                        else{failedDeletions.push_back(userIdStr+" error: "+to_string(deleteUser));}
+                    }
                 }
-
-                bioStarSemaphore.release();
 
                 Value json;
                 if(deletedCount > 0 && failedDeletions.empty()){
@@ -763,7 +801,6 @@ class UserCtrl : public HttpController<UserCtrl> {
                 callback(resp);
             }
             catch(const exception& e){
-                bioStarSemaphore.release();
                 Value json;
                 json["error"]="backend error";
                 json["message"]=e.what();
@@ -775,11 +812,8 @@ class UserCtrl : public HttpController<UserCtrl> {
         }
 
         void deleteUser(const HttpRequestPtr &req, function<void(const HttpResponsePtr &)> &&callback){
-            bioStarSemaphore.acquire();
-
             auto idParam = req->getParameter("id");
             if(idParam.empty()){
-                bioStarSemaphore.release();
                 Value json;
                 json["error"] = "missing id";
                 json["code"] = 400;
@@ -792,7 +826,12 @@ class UserCtrl : public HttpController<UserCtrl> {
             try{
                 long userId = std::stol(idParam);
                 (void)userId;
-                int deleteUser=BS2_RemoveUser(context, deviceId, &idParam[0], static_cast<uint32_t>(1));
+                int deleteUser;
+                {
+                    SemaphoreGuard guard(bioStarSemaphore);
+                    deleteUser=BS2_RemoveUser(context, deviceId, &idParam[0], static_cast<uint32_t>(1));
+                }
+
                 if(deleteUser==BS_SDK_SUCCESS){
                     pqxx::connection c(databaseConnection);
                     if(!c.is_open()){
@@ -803,7 +842,6 @@ class UserCtrl : public HttpController<UserCtrl> {
                         auto resp=HttpResponse::newHttpJsonResponse(json);
                         resp->setStatusCode(k500InternalServerError);
                         callback(resp);
-                        bioStarSemaphore.release();
                         return;
                     }
 
@@ -819,7 +857,6 @@ class UserCtrl : public HttpController<UserCtrl> {
                     auto resp = HttpResponse::newHttpJsonResponse(json);
                     resp->setStatusCode(k200OK);
                     callback(resp);
-                    bioStarSemaphore.release();
                     return;
                 }
                 else{
@@ -830,7 +867,6 @@ class UserCtrl : public HttpController<UserCtrl> {
                     auto resp=HttpResponse::newHttpJsonResponse(json);
                     resp->setStatusCode(k500InternalServerError);
                     callback(resp);
-                    bioStarSemaphore.release();
                     return;
                 }
             }
@@ -841,7 +877,6 @@ class UserCtrl : public HttpController<UserCtrl> {
                 json["code"]=400;
                 auto resp = HttpResponse::newHttpJsonResponse(json);
                 resp->setStatusCode(k400BadRequest);
-                bioStarSemaphore.release();
                 callback(resp);
             }
             catch(const out_of_range& e){
@@ -851,7 +886,6 @@ class UserCtrl : public HttpController<UserCtrl> {
                 json["code"]=400;
                 auto resp = HttpResponse::newHttpJsonResponse(json);
                 resp->setStatusCode(k400BadRequest);
-                bioStarSemaphore.release();
                 callback(resp);
             }
 
@@ -862,7 +896,6 @@ class UserCtrl : public HttpController<UserCtrl> {
                 json["code"]=500;
                 auto resp = HttpResponse::newHttpJsonResponse(json);
                 resp->setStatusCode(k500InternalServerError);
-                bioStarSemaphore.release();
                 callback(resp);
             }
         }
@@ -879,91 +912,88 @@ class UserCtrl : public HttpController<UserCtrl> {
                 return;
             }
 
-            bioStarSemaphore.acquire();
-            deviceUsedSemaphore.acquire();
-
             BS2Fingerprint finger={0};
             uint32_t outQuality=0;
-            uint32_t quality=50;
-            uint8_t templateFormat=0;
+            uint32_t imageWidth=0;
+            uint32_t imageHeight=0;
+            char* base64String=nullptr;
+            {
+                SemaphoreGuard bioGuard(bioStarSemaphore);
+                SemaphoreGuard deviceGuard(deviceUsedSemaphore);
 
-            int scanFinger=BS_SDK_SUCCESS;
-            for(uint32_t templateIndex=0; templateIndex<BS2_TEMPLATE_PER_FINGER; templateIndex++){
-                scanFinger=BS2_ScanFingerprintEx(context,deviceId,&finger,templateIndex,quality,templateFormat,&outQuality,OnReadyToScanCallback);
-                if(scanFinger!=BS_SDK_SUCCESS){
+                uint32_t quality=50;
+                uint8_t templateFormat=0;
+
+                int scanFinger=BS_SDK_SUCCESS;
+                for(uint32_t templateIndex=0; templateIndex<BS2_TEMPLATE_PER_FINGER; templateIndex++){
+                    scanFinger=BS2_ScanFingerprintEx(context,deviceId,&finger,templateIndex,quality,templateFormat,&outQuality,OnReadyToScanCallback);
+                    if(scanFinger!=BS_SDK_SUCCESS){
+                        Value json;
+                        json["error"] = "error while scanning finger";
+                        json["code"] = 500;
+                        auto resp = HttpResponse::newHttpJsonResponse(json);
+                        resp->setStatusCode(k500InternalServerError);
+                        callback(resp);
+                        return;
+                    }
+                }
+                int verifyFinger=BS2_VerifyFingerprint(context,deviceId,&finger);
+                if(verifyFinger!=BS_SDK_SUCCESS){
+                    printf("verify failed: %d\n", verifyFinger);
                     Value json;
-                    json["error"] = "error while scanning finger";
+                    json["error"] = "the two scans don't look like the same finger, please scan again";
+                    json["code"] = 400;
+                    auto resp = HttpResponse::newHttpJsonResponse(json);
+                    resp->setStatusCode(k400BadRequest);
+                    callback(resp);
+                    return;
+                }
+
+                uint8_t* imageObj=NULL;
+                /*
+                NOTE TO SELF
+                sdk says it should be IN, but it's actually OUT. if it breaks (once again)
+                then change values to 288 and 320
+                */
+                int getImage=BS2_GetLastFingerprintImage(context,deviceId,&imageObj,&imageWidth,&imageHeight);
+                if(getImage!=BS_SDK_SUCCESS||imageObj==NULL){
+                    Value json;
+                    json["error"] = "error generating image";
                     json["code"] = 500;
-                    bioStarSemaphore.release();
-                    deviceUsedSemaphore.release();
                     auto resp = HttpResponse::newHttpJsonResponse(json);
                     resp->setStatusCode(k500InternalServerError);
                     callback(resp);
                     return;
                 }
-            }
-            int verifyFinger=BS2_VerifyFingerprint(context,deviceId,&finger);
-            if(verifyFinger!=BS_SDK_SUCCESS){
-                printf("verify failed: %d\n", verifyFinger);
-                Value json;
-                json["error"] = "the two scans don't look like the same finger, please scan again";
-                json["code"] = 400;
-                bioStarSemaphore.release();
-                deviceUsedSemaphore.release();
-                auto resp = HttpResponse::newHttpJsonResponse(json);
-                resp->setStatusCode(k400BadRequest);
-                callback(resp);
-                return;
-            }
 
-            uint8_t* imageObj=NULL;
-            /*
-            NOTE TO SELF
-            sdk says it should be IN, but it's actually OUT. if it breaks (once again)
-            then change values to 288 and 320
-            */
-            uint32_t imageWidth=0; 
-            uint32_t imageHeight=0;
+                BS2ObjectGuard imageGuard(imageObj);
 
-            int getImage=BS2_GetLastFingerprintImage(context,deviceId,&imageObj,&imageWidth,&imageHeight);
-            if(getImage!=BS_SDK_SUCCESS||imageObj==NULL){
-                Value json;
-                json["error"] = "error generating image";
-                json["code"] = 500;
-                bioStarSemaphore.release();
-                deviceUsedSemaphore.release();
-                auto resp = HttpResponse::newHttpJsonResponse(json);
-                resp->setStatusCode(k500InternalServerError);
-                callback(resp);
-                return;
+                base64String=grayscaleToJpegBase64(imageObj, imageWidth, imageHeight);
+                if(!base64String){
+                    Value json;
+                    json["error"] = "error encoding fingerprint image to jpeg";
+                    json["code"] = 500;
+                    auto resp = HttpResponse::newHttpJsonResponse(json);
+                    resp->setStatusCode(k500InternalServerError);
+                    callback(resp);
+                    return;
+                }
+                printf("got an image!! jpeg size: %zu bytes (base64)\n", strlen(base64String));
+
             }
 
-            char* base64String=grayscaleToJpegBase64(imageObj, imageWidth, imageHeight);
-            if(!base64String){
-                Value json;
-                json["error"] = "error encoding fingerprint image to jpeg";
-                json["code"] = 500;
-                bioStarSemaphore.release();
-                deviceUsedSemaphore.release();
-                auto resp = HttpResponse::newHttpJsonResponse(json);
-                resp->setStatusCode(k500InternalServerError);
-                callback(resp);
-                return;
-            }
-            printf("got an image!! jpeg size: %zu bytes (base64)\n", strlen(base64String));
+            CStringGuard base64Guard(base64String);
 
-            bioStarSemaphore.release();
-            deviceUsedSemaphore.release();
+            CStringGuard t1Guard(fingerprintToBase64(finger.data[0], BS2_FINGER_TEMPLATE_SIZE));
+            CStringGuard t2Guard(fingerprintToBase64(finger.data[1], BS2_FINGER_TEMPLATE_SIZE));
+            const char* template1Base64=t1Guard.get();
+            const char* template2Base64=t2Guard.get();
 
-            char* template1Base64=fingerprintToBase64(finger.data[0], BS2_FINGER_TEMPLATE_SIZE);
-            char* template2Base64=fingerprintToBase64(finger.data[1], BS2_FINGER_TEMPLATE_SIZE);
-            printf("[DEBUG] template1 raw len: %zu, template2 raw len: %zu (expect 512 each)\n",strlen(template1Base64), strlen(template2Base64));
+            printf("[DEBUG] template1 raw len: %zu, template2 raw len: %zu (expect 512 each)\n",template1Base64?strlen(template1Base64):0,template2Base64?strlen(template2Base64):0);
             if(!template1Base64||!template2Base64){
                 Value json;
                 json["error"] = "error encoding fingerprint templates";
                 json["code"] = 500;
-                if(template1Base64){free(template1Base64);}
-                if(template2Base64){free(template2Base64);}
                 auto resp = HttpResponse::newHttpJsonResponse(json);
                 resp->setStatusCode(k500InternalServerError);
                 callback(resp);
@@ -979,9 +1009,6 @@ class UserCtrl : public HttpController<UserCtrl> {
                 auto resp=HttpResponse::newHttpJsonResponse(json);
                 resp->setStatusCode(k500InternalServerError);
                 callback(resp);
-                free(base64String);
-                free(template1Base64);
-                free(template2Base64);
                 return;
             }
 
@@ -1001,9 +1028,6 @@ class UserCtrl : public HttpController<UserCtrl> {
                 auto resp=HttpResponse::newHttpJsonResponse(json);
                 resp->setStatusCode(k500InternalServerError);
                 callback(resp);
-                free(base64String);
-                free(template1Base64);
-                free(template2Base64);
                 return;
             }
 
@@ -1026,9 +1050,6 @@ class UserCtrl : public HttpController<UserCtrl> {
                 auto resp=HttpResponse::newHttpJsonResponse(json);
                 resp->setStatusCode(k500InternalServerError);
                 callback(resp);
-                free(base64String);
-                free(template1Base64);
-                free(template2Base64);
                 return;
             }
 
@@ -1041,9 +1062,6 @@ class UserCtrl : public HttpController<UserCtrl> {
                 auto resp = HttpResponse::newHttpJsonResponse(json);
                 resp->setStatusCode(k400BadRequest);
                 callback(resp);
-                free(base64String);
-                free(template1Base64);
-                free(template2Base64);
                 return;
             }
 
@@ -1076,9 +1094,6 @@ class UserCtrl : public HttpController<UserCtrl> {
             auto resp=HttpResponse::newHttpJsonResponse(json);
             resp->setStatusCode(k200OK);
             callback(resp);
-            free(base64String);
-            free(template1Base64);
-            free(template2Base64);
             return;
         }
 
@@ -1094,12 +1109,13 @@ class UserCtrl : public HttpController<UserCtrl> {
                 return;
             }
             
-            bioStarSemaphore.acquire();
-            deviceUsedSemaphore.acquire();
             BS2Card card={0};
-            int startScan=BS2_ScanCard(context, deviceId, &card, OnReadyToScanCallback);
-            deviceUsedSemaphore.release();
-            bioStarSemaphore.release();
+            int startScan;
+            {
+                SemaphoreGuard bioGuard(bioStarSemaphore);
+                SemaphoreGuard deviceGuard(deviceUsedSemaphore);
+                startScan=BS2_ScanCard(context, deviceId, &card, OnReadyToScanCallback);
+            }
             printf("scan returned: %d\n", startScan);
             if(startScan!=BS_SDK_SUCCESS){
                 printf("failed to start scan with code: %d\n", startScan);
@@ -1156,8 +1172,8 @@ class UserCtrl : public HttpController<UserCtrl> {
 
                 printf("card scanned: %s\n", cardTypeStr.c_str());
 
-                char* dataBase64=fingerprintToBase64(card.card.data, card.card.size);
-                if(!dataBase64){
+                CStringGuard dataGuard(fingerprintToBase64(card.card.data, card.card.size));
+                if(!dataGuard){
                     Value json;
                     json["status"] = "error";
                     json["error"] = "error encoding card data";
@@ -1175,12 +1191,11 @@ class UserCtrl : public HttpController<UserCtrl> {
                 json["smartcard_type"] = static_cast<int>(card.card.type);
                 json["smartcard_header"] = string(uidStr);
                 json["smartcard_data_size"] = static_cast<int>(card.card.size);
-                json["smartcard_data"] = dataBase64;
+                json["smartcard_data"] = dataGuard.get();
 
                 auto resp = HttpResponse::newHttpJsonResponse(json);
                 resp->setStatusCode(k200OK);
                 callback(resp);
-                free(dataBase64);
                 return;
             } 
             else{
@@ -1552,7 +1567,7 @@ class UserCtrl : public HttpController<UserCtrl> {
                 Value resultArray = arrayValue;
                 for(const auto& row : r){
                     pqxx::bytes raw=row["smartcard_data"].as<pqxx::bytes>();
-                    char* dataBase64=fingerprintToBase64(reinterpret_cast<const uint8_t*>(raw.data()), static_cast<uint32_t>(raw.size()));
+                    CStringGuard dataGuard(fingerprintToBase64(reinterpret_cast<const uint8_t*>(raw.data()), static_cast<uint32_t>(raw.size())));
 
                     Value cardObject = objectValue;
                     cardObject["user_card_id"]=row["user_card_id"].as<int>();
@@ -1561,12 +1576,11 @@ class UserCtrl : public HttpController<UserCtrl> {
                     cardObject["smartcard_type"]=row["smartcard_type"].as<int>();
                     cardObject["smartcard_header"]=row["smartcard_header"].as<string>();
                     cardObject["smartcard_data_size"]=row["smartcard_data_size"].as<int>();
-                    cardObject["smartcard_data"]=dataBase64?string(dataBase64):"";
+                    cardObject["smartcard_data"]=dataGuard?string(dataGuard.get()):"";
                     cardObject["created_at"]=row["created_at"].as<string>();
                     cardObject["updated_at"]=row["updated_at"].as<string>();
                     cardObject["user_card_count"]=row["user_card_count"].as<int>();
 
-                    if(dataBase64){free(dataBase64);}
                     resultArray.append(cardObject);
                 }
 
@@ -1591,17 +1605,6 @@ class UserCtrl : public HttpController<UserCtrl> {
         }
 };
 
-//using raii bc old device semaphore breaks
-struct SemaphoreTryGuard {
-    std::binary_semaphore& sem;
-    bool owns;
-    explicit SemaphoreTryGuard(std::binary_semaphore& s) : sem(s), owns(s.try_acquire()) {}
-    ~SemaphoreTryGuard(){ if(owns){ sem.release(); } }
-    explicit operator bool() const { return owns; }
-    SemaphoreTryGuard(const SemaphoreTryGuard&) = delete;
-    SemaphoreTryGuard& operator=(const SemaphoreTryGuard&) = delete;
-};
-
 Task<> fetchBioStarData(){
     auto loop = app().getLoop();
     while(true){
@@ -1611,8 +1614,8 @@ Task<> fetchBioStarData(){
                 try{
                     uint32_t maxId=0;
                     uint32_t defaultPageSize=1024; //this is about week's worth of logs
-                    BS2Event* outEventLogObjs;
-                    uint32_t numLog;
+                    BS2Event* outEventLogObjs=nullptr;
+                    uint32_t numLog=0;
 
                     std::time_t raw_time = std::time(nullptr);
                     char buffer[80];
@@ -1636,43 +1639,47 @@ Task<> fetchBioStarData(){
                         }
                         catch (const std::exception& e){printf("database error: %s\n", e.what());}
 
-                        bioStarSemaphore.acquire();
-                        try{
-                            int getLog=BS2_GetLog(context, deviceId, maxId, defaultPageSize, &outEventLogObjs, &numLog);
-                            if(getLog==BS_SDK_SUCCESS){
-                                if(numLog>0&&outEventLogObjs!=nullptr){
-                                    printf("starting db transaction to insert %u entries\n", numLog);
-                                    pqxx::work txn(c);
-                                    uint32_t inserted = 0;
-                                    for(uint32_t i=0;i<numLog;i++){
-                                        BS2Event eventLog=outEventLogObjs[i];
-                                        int64_t parsedUserId = 0;
-                                        string userIdStr(eventLog.userID, strnlen(eventLog.userID, BS2_USER_ID_SIZE));
-                                        if (!userIdStr.empty()){try{parsedUserId=stoll(userIdStr);}catch(...){parsedUserId=0;}}
-                                        time_t log_raw_time = static_cast<time_t>(eventLog.dateTime);
-                                        char log_time_str[80];
-                                        strftime(log_time_str, sizeof(log_time_str), "%Y-%m-%d %H:%M:%S", std::localtime(&log_raw_time));
-
-                                        if (parsedUserId < 0 || parsedUserId > std::numeric_limits<int32_t>::max()) {
-                                            printf("event id=%d has suspicious user_id=%lld, skipping\n", eventLog.id, (long long)parsedUserId);
-                                            continue;
-                                        }
-
-                                        txn.exec_prepared("insert_attendance",deviceId,eventLog.id,parsedUserId,log_time_str,eventLog.code);
-                                        inserted++;
+                        {
+                            SemaphoreGuard bioGuard(bioStarSemaphore);
+                            try{
+                                int getLog=BS2_GetLog(context, deviceId, maxId, defaultPageSize, &outEventLogObjs, &numLog);
+                                if(getLog==BS_SDK_SUCCESS){
+                                    BS2ObjectGuard logGuard;
+                                    if(outEventLogObjs!=nullptr){
+                                        logGuard.reset(outEventLogObjs);
                                     }
-                                    txn.commit();
-                                    printf("inserted and committed %u entries successfully!\n", inserted);
-                                    BS2_ReleaseObject(outEventLogObjs);
+
+                                    if(numLog>0&&outEventLogObjs!=nullptr){
+                                        printf("starting db transaction to insert %u entries\n", numLog);
+                                        pqxx::work txn(c);
+                                        uint32_t inserted = 0;
+                                        for(uint32_t i=0;i<numLog;i++){
+                                            BS2Event eventLog=outEventLogObjs[i];
+                                            int64_t parsedUserId = 0;
+                                            string userIdStr(eventLog.userID, strnlen(eventLog.userID, BS2_USER_ID_SIZE));
+                                            if (!userIdStr.empty()){try{parsedUserId=stoll(userIdStr);}catch(...){parsedUserId=0;}}
+                                            time_t log_raw_time = static_cast<time_t>(eventLog.dateTime);
+                                            char log_time_str[80];
+                                            strftime(log_time_str, sizeof(log_time_str), "%Y-%m-%d %H:%M:%S", std::localtime(&log_raw_time));
+
+                                            if (parsedUserId < 0 || parsedUserId > std::numeric_limits<int32_t>::max()) {
+                                                printf("event id=%d has suspicious user_id=%lld, skipping\n", eventLog.id, (long long)parsedUserId);
+                                                continue;
+                                            }
+
+                                            txn.exec_prepared("insert_attendance",deviceId,eventLog.id,parsedUserId,log_time_str,eventLog.code);
+                                            inserted++;
+                                        }
+                                        txn.commit();
+                                        printf("inserted and committed %u entries successfully!\n", inserted);
+                                    }
                                 }
-                                bioStarSemaphore.release();
+                                else{
+                                    printf("fetching error occured!\n");
+                                }
                             }
-                            else{
-                                printf("fetching error occured!\n");
-                                bioStarSemaphore.release();
-                            }
+                            catch(...){throw;}
                         }
-                        catch(...){bioStarSemaphore.release(); throw;}
                     }
                 }
                 catch(const std::exception& e){
@@ -1700,11 +1707,12 @@ Task<> rebootBioStarDevice(){
         co_await sleepCoro(loop,targetTime-now);
         printf("executing daily reboot!\n");
 
-        bioStarSemaphore.acquire();
-        int deviceRebootScheduled=BS2_RebootDevice(context,deviceId);
-        if(deviceRebootScheduled==BS_SDK_SUCCESS){printf("device was rebooted successfully!\n");}
-        else{printf("there was an issue rebooting the device\n");}
-        bioStarSemaphore.release();
+        {
+            SemaphoreGuard guard(bioStarSemaphore);
+            int deviceRebootScheduled=BS2_RebootDevice(context,deviceId);
+            if(deviceRebootScheduled==BS_SDK_SUCCESS){printf("device was rebooted successfully!\n");}
+            else{printf("there was an issue rebooting the device\n");}
+        }
     }
     co_return;
 }
@@ -1751,6 +1759,8 @@ int main(int argc, char* argv[]){
                         int autoSearch = BS2_SearchDevices(context);
                         if(autoSearch == BS_SDK_SUCCESS){
                             int foundDevice=BS2_GetDevices(context, &deviceList, &numDevice);
+                            BS2ObjectGuard deviceListGuard;
+                            if(deviceList!=nullptr){deviceListGuard.reset(deviceList);}
                             if(foundDevice==BS_SDK_SUCCESS && numDevice>0){
                                 printf("devices found: %u\n",numDevice);
                                 for(uint32_t i=0;i<numDevice;i++){printf("device %u: ID=%u\n",i+1,deviceList[i]);}
@@ -1796,7 +1806,6 @@ int main(int argc, char* argv[]){
         }
         else{
             printf("sdk initialization failed: %d\n", result);
-            return 0;
         }
     }
     else{printf("out of memory\n");}
