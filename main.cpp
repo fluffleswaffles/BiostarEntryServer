@@ -268,21 +268,26 @@ bool getUserFP(int userId,vector<UserFingerprint>& fingerprints){
         return false;
     }
     pqxx::work txn(c);
-    string query = "SELECT finger_id, finger_print_id, fp_template FROM billing.dic.users_bio WHERE id_user="+to_string(userId);
+    //ONLY use dense_rank from now on to prevent database corruption on the device
+    string query = "SELECT finger_id, fp_template DENSE_RANK() OVER (ORDER BY finger_id) - 1 AS device_slot FROM billing.dic.users_bio WHERE id_user="+to_string(userId)+" ORDER BY finger_id ";
     pqxx::result r=txn.exec(query);
     txn.commit();
     if(r.empty()){printf("empty result from db\n");return false;}
     map<int, vector<vector<unsigned char>>> fingerGroups;
+    map<int, int> fingerSlots;
 
     for(const auto& row : r){
         int fingerId = row["finger_id"].as<int>();
+        int deviceSlot = row["device_slot"].as<int>();
         string fpTemplate=row["fp_template"].as<string>();
-        printf("getUserFP raw string len=%zu for finger_id=%d\n", fpTemplate.length(), fingerId);
+        printf("getUserFP raw string len=%zu for finger_id=%d (device_slot=%d)\n", fpTemplate.length(), fingerId, deviceSlot);
         vector<unsigned char> templateData=base64_decode(fpTemplate);
         fingerGroups[fingerId].push_back(move(templateData));
+        fingerSlots[fingerId]=deviceSlot;
     }
+    if(fingerGroups.size() > BS2_MAX_NUM_OF_FINGER_PER_USER){printf("user %d has %zu enrolled fingerprints, device supports only %d per user - refusing to upload\n",userId, fingerGroups.size(), BS2_MAX_NUM_OF_FINGER_PER_USER);return false;}
     for(auto& [fingerId, templates] : fingerGroups){
-        UserFingerprint ufp(fingerId, 0, templates);
+        UserFingerprint ufp(fingerSlots[fingerId], 0, templates);
         if(!ufp.valid){
             printf("user %d: finger_id=%d is corrupted in the database. skipping it\n", userId, fingerId);
             continue;
@@ -438,7 +443,9 @@ vector<UserUploadResult> UploadUsers(vector<User> bioUsers){
 
         size_t validCardCount = deviceInfo.cardSupported ? bioUser.userCards.size() : 0;
         user.numCards=static_cast<unsigned char>(validCardCount);
-        size_t validFingerCount = bioUser.userFingersPrint.size();
+        size_t validFingerCount = static_cast<size_t>(count_if(
+            bioUser.userFingersPrint.begin(), bioUser.userFingersPrint.end(),
+            [](const UserFingerprint& f){return f.valid;}));
         user.numFingers=deviceInfo.fingerSupported ? static_cast<unsigned char>(validFingerCount) : 0;
         user.numFaces=deviceInfo.faceSupported ? static_cast<unsigned char>(bioUser.numFaces) : 0;
 
@@ -500,6 +507,7 @@ vector<UserUploadResult> UploadUsers(vector<User> bioUsers){
             BS2Fingerprint* currFingerObjs=userBlob[0].fingerObjs;
             size_t written=0;
             for(const auto& ufp : bioUser.userFingersPrint){
+                if(!ufp.valid){continue;}
                 if(written>=validFingerCount){break;} //extra safety net it should never trigger
                 unsigned char fingerIndex=static_cast<unsigned char>(ufp.fingerIndex);
                 unsigned char fingerFlag=static_cast<unsigned char>(ufp.flag);
@@ -629,6 +637,8 @@ class UserCtrl : public HttpController<UserCtrl> {
             ADD_METHOD_TO(UserCtrl::syncHandler, "/enroll/sync", Post);
             ADD_METHOD_TO(UserCtrl::deleteUnusedUsers,"/enroll/deleteUnused",Delete); //tested, works perfectly
             ADD_METHOD_TO(UserCtrl::deleteUser,"/enroll/deleteUser",Delete);
+            ADD_METHOD_TO(UserCtrl::deleteFingerprint,"/enroll/deleteFingerprint",Delete);
+            ADD_METHOD_TO(UserCtrl::deleteKeycard,"/enroll/deleteKeycard",Delete);
             ADD_METHOD_TO(UserCtrl::scanNewUser,"/enroll/scanNewUser",Post);
             ADD_METHOD_TO(UserCtrl::scanNewCard,"/enroll/scanNewCard",Post);
             ADD_METHOD_TO(UserCtrl::scanToDb,"/enroll/scanToDb",Post);
@@ -721,18 +731,26 @@ class UserCtrl : public HttpController<UserCtrl> {
             }
 
             pqxx::work txn(c);
+            int successCount=0;
+            Value failedUsers=arrayValue;
             for(const auto& item : uploadResult){
+                if(item.getResult()!=1){
+                    failedUsers.append(item.getUserId());
+                    continue;
+                }
                 auto time_t = chrono::system_clock::to_time_t(item.getUpdateTime());
                 char buffer[64];
                 strftime(buffer, sizeof(buffer), "%Y-%m-%d %H:%M:%S", localtime(&time_t));
                 string query="UPDATE billing.dic.users_bio_upd SET date_enroll=" + txn.quote(string(buffer)) + " WHERE id_user=" + txn.quote(item.getUserId()) + ";";
                 txn.exec(query);
+                successCount++;
             }
             txn.commit();
 
             Value json;
-            json["status"]="success";
-            json["message"]=to_string(uploadResult.size())+"uploaded";
+            json["status"]=failedUsers.empty() ? "success" : "partial_success";
+            json["message"]=to_string(successCount)+" uploaded, "+to_string(failedUsers.size())+" failed";
+            json["failed_users"]=failedUsers;
             json["code"]=200;
             auto resp=HttpResponse::newHttpJsonResponse(json);
             resp->setStatusCode(k200OK);
@@ -846,8 +864,8 @@ class UserCtrl : public HttpController<UserCtrl> {
                     }
 
                     pqxx::work txn(c);
-                    string query = "DELETE FROM billing.dic.users_bio WHERE id_user="+to_string(userId);
-                    pqxx::result r=txn.exec(query);
+                    txn.exec("DELETE FROM billing.dic.users_bio WHERE id_user="+to_string(userId));
+                    txn.exec("DELETE FROM billing.dic.users_cards WHERE id_user="+to_string(userId));
                     txn.commit();
 
                     Value json;
@@ -898,6 +916,116 @@ class UserCtrl : public HttpController<UserCtrl> {
                 resp->setStatusCode(k500InternalServerError);
                 callback(resp);
             }
+        }
+
+        void deleteFingerprint(const HttpRequestPtr &req, function<void(const HttpResponsePtr &)> &&callback){
+            auto idParam=req->getParameter("id");
+            auto fpParam=req->getParameter("fp_id");
+            if(idParam.empty()||fpParam.empty()){
+                Value json;
+                json["error"] = "missing id";
+                json["code"] = 400;
+                auto resp = HttpResponse::newHttpJsonResponse(json);
+                resp->setStatusCode(k400BadRequest);
+                callback(resp);
+                return;
+            }
+
+            int userId=stoi(idParam);
+            int fingerId=stoi(fpParam);
+
+            pqxx::connection c(databaseConnection);
+            if(!c.is_open()){
+                Value json;
+                json["status"]="error";
+                json["message"]="database error";
+                json["code"]=500;
+                auto resp=HttpResponse::newHttpJsonResponse(json);
+                resp->setStatusCode(k500InternalServerError);
+                callback(resp);
+                return;
+            }
+            try{
+                pqxx::work txn(c);
+                string query = "DELETE FROM billing.dic.users_bio WHERE id_user = $1 AND finger_id = $2";
+                string bioUpd=R"( INSERT INTO billing.dic.users_bio_upd (id_user, date_scan) VALUES ($1, now()) ON CONFLICT (id_user)  DO UPDATE SET date_scan = now() )";
+                txn.exec_params(bioUpd, userId);
+                txn.exec_params(query, userId, fingerId);
+                txn.commit();
+            }
+            catch(const std::exception& e){
+                Value json;
+                json["status"]="error";
+                json["message"]=e.what();
+                json["code"]=500;
+                auto resp=HttpResponse::newHttpJsonResponse(json);
+                resp->setStatusCode(k500InternalServerError);
+                callback(resp);
+                return;
+            }
+
+            Value json;
+            json["status"] = "success";
+            json["message"] = "deleted successfully";
+            json["code"] = 200;
+            auto resp = HttpResponse::newHttpJsonResponse(json);
+            resp->setStatusCode(k200OK);
+            callback(resp);
+        }
+
+        void deleteKeycard(const HttpRequestPtr &req, function<void(const HttpResponsePtr &)> &&callback){
+            auto idParam = req->getParameter("id");
+            auto kcParam = req->getParameter("kc_id");
+            if(idParam.empty()||kcParam.empty()){
+                Value json;
+                json["error"] = "missing id";
+                json["code"] = 400;
+                auto resp = HttpResponse::newHttpJsonResponse(json);
+                resp->setStatusCode(k400BadRequest);
+                callback(resp);
+                return;
+            }
+
+            int userId=stoi(idParam);
+            int keycardId=stoi(kcParam);
+
+            pqxx::connection c(databaseConnection);
+            if(!c.is_open()){
+                Value json;
+                json["status"]="error";
+                json["message"]="database error";
+                json["code"]=500;
+                auto resp=HttpResponse::newHttpJsonResponse(json);
+                resp->setStatusCode(k500InternalServerError);
+                callback(resp);
+                return;
+            }
+            try{
+                pqxx::work txn(c);
+                string query = "DELETE FROM billing.dic.users_cards WHERE id_user = $1 AND smartcard_id = $2";
+                string bioUpd=R"( INSERT INTO billing.dic.users_bio_upd (id_user, date_scan) VALUES ($1, now()) ON CONFLICT (id_user)  DO UPDATE SET date_scan = now() )";
+                txn.exec_params(bioUpd, userId);
+                txn.exec_params(query, userId, keycardId);
+                txn.commit();
+            }
+            catch(const std::exception& e){
+                Value json;
+                json["status"]="error";
+                json["message"]=e.what();
+                json["code"]=500;
+                auto resp=HttpResponse::newHttpJsonResponse(json);
+                resp->setStatusCode(k500InternalServerError);
+                callback(resp);
+                return;
+            }
+
+            Value json;
+            json["status"] = "success";
+            json["message"] = "deleted successfully";
+            json["code"] = 200;
+            auto resp = HttpResponse::newHttpJsonResponse(json);
+            resp->setStatusCode(k200OK);
+            callback(resp);
         }
 
         void scanNewUser(const HttpRequestPtr &req, function<void(const HttpResponsePtr &)> &&callback){
@@ -1656,6 +1784,7 @@ Task<> fetchBioStarData(){
                                         for(uint32_t i=0;i<numLog;i++){
                                             BS2Event eventLog=outEventLogObjs[i];
                                             int64_t parsedUserId = 0;
+                                            int logDeviceId=deviceId;
                                             string userIdStr(eventLog.userID, strnlen(eventLog.userID, BS2_USER_ID_SIZE));
                                             if (!userIdStr.empty()){try{parsedUserId=stoll(userIdStr);}catch(...){parsedUserId=0;}}
                                             time_t log_raw_time = static_cast<time_t>(eventLog.dateTime);
@@ -1668,8 +1797,12 @@ Task<> fetchBioStarData(){
                                             }
 
                                             uint32_t eventCode=eventLog.code;
-                                            if(eventCode == 4102){eventCode = 4865;printf("event id=%d: replaced code 4102 with 4865\n", eventLog.id);}
-                                            txn.exec_prepared("insert_attendance",deviceId,eventLog.id,parsedUserId,log_time_str,eventCode);
+                                            if(eventCode == 4102){
+                                                eventCode = 4865;
+                                                logDeviceId=deviceId/2; //THIS IS ONLY FOR CARD AUTH
+                                                printf("event id=%d: replaced code 4102 with 4865\n", eventLog.id);
+                                            }
+                                            txn.exec_prepared("insert_attendance",logDeviceId,eventLog.id,parsedUserId,log_time_str,eventCode);
                                             inserted++;
                                         }
                                         txn.commit();

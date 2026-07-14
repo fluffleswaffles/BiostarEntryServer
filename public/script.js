@@ -457,6 +457,7 @@ function renderCards(cardItems) {
         return;
     }
 
+    const userId = state.selectedUserId;
     const html = cardItems.map(card => {
         const smartcardId = card.smartcard_id ?? card.user_card_id ?? '?';
         const count = card.user_card_count ?? 0;
@@ -470,6 +471,11 @@ function renderCards(cardItems) {
                     <span class="card-detail">· Ключей: ${count}</span>
                     <span class="card-detail">· ${header}</span>
                 </div>
+                <div class="card-actions">
+                    <button class="btn btn-danger btn-small" onclick="deleteKeycard(${userId}, ${smartcardId})">
+                        <img src="assets/icons/trash.webp" alt="Удалить" width="16" height="16" style="vertical-align:middle;">
+                    </button>
+                </div>
             </div>
         `;
     }).join('');
@@ -477,15 +483,75 @@ function renderCards(cardItems) {
     cardsList.innerHTML = html;
 }
 
-window.deleteFingerprint = function(userId, fingerId) {
-    showToast(`Удаление отпечатка #${fingerId} у пользователя ${userId}`, 'info');
+window.deleteFingerprint = async function(userId, fingerId) {
+    if (!confirm(`Удалить отпечаток #${fingerId} у пользователя ${userId}?`)) return;
+    try {
+        const deleteResp = await fetch(API_BASE + `/enroll/deleteFingerprint?id=${userId}&fp_id=${fingerId}`, { method: 'DELETE' });
+        if (!deleteResp.ok) {
+            const err = await deleteResp.json().catch(() => ({}));
+            throw new Error(err.message || err.error || 'Ошибка удаления отпечатка');
+        }
+        showToast('Отпечаток удалён из базы, синхронизация с устройством', 'info');
+
+        const syncResp = await fetch(API_BASE + '/enroll/sync?all=false', { method: 'POST' });
+        if (!syncResp.ok) {
+            const err = await syncResp.json().catch(() => ({}));
+            throw new Error(err.message || err.error || 'Ошибка синхронизации');
+        }
+
+        showToast('Отпечаток удален и устройство синхронизировано', 'success');
+        await loadUserFingers(userId);
+    } catch (e) {
+        console.error('deleteFingerprint error:', e);
+        showToast('Ошибка удаления отпечатка: ' + e.message, 'error');
+    }
+};
+
+window.deleteKeycard = async function(userId, keycardId) {
+    if (!confirm(`Удалить ключ #${keycardId} у пользователя ${userId}?`)) return;
+    try {
+        const deleteResp = await fetch(API_BASE + `/enroll/deleteKeycard?id=${userId}&kc_id=${keycardId}`, { method: 'DELETE' });
+        if (!deleteResp.ok) {
+            const err = await deleteResp.json().catch(() => ({}));
+            throw new Error(err.message || err.error || 'Ошибка удаления ключа');
+        }
+        showToast('Ключ удален из базы, синхронизация с устройством...', 'info');
+        const syncResp = await fetch(API_BASE + '/enroll/sync?all=false', { method: 'POST' });
+        if (!syncResp.ok) {
+            const err = await syncResp.json().catch(() => ({}));
+            throw new Error(err.message || err.error || 'Ошибка синхронизации');
+        }
+
+        showToast('Ключ удален и устройство синхронизировано', 'success');
+        await loadUserCards(userId);
+    } catch (e) {
+        console.error('deleteKeycard error:', e);
+        showToast('Ошибка удаления ключа: ' + e.message, 'error');
+    }
 };
 
 if (btnDeleteUser) {
-    btnDeleteUser.addEventListener('click', function() {
+    btnDeleteUser.addEventListener('click', async function() {
         if (!state.selectedUserId) return;
         if (!confirm('Удалить пользователя ID ' + state.selectedUserId + '?')) return;
-        showToast(`Удаление пользователя ${state.selectedUserId}`, 'info');
+        const userId = state.selectedUserId;
+        try {
+            showToast('Удаление пользователя...', 'info');
+            const deleteResp = await fetch(API_BASE + '/enroll/deleteUser?id=' + userId, { method: 'DELETE' });
+            if (!deleteResp.ok) {
+                const err = await deleteResp.json().catch(() => ({}));
+                throw new Error(err.message || err.error || 'Ошибка удаления пользователя');
+            }
+            showToast('Пользователь удален', 'success');
+            state.selectedUserId = null;
+            state.selectedUserFingers = null;
+            state.selectedUserCards = [];
+            clearUserCard();
+            await loadAllUsers();
+        } catch (e) {
+            console.error('deleteUser error:', e);
+            showToast('Ошибка удаления пользователя: ' + e.message, 'error');
+        }
     });
 }
 
@@ -931,9 +997,22 @@ if (btnSyncUsers) {
 }
 
 if (btnDeleteUnused) {
-    btnDeleteUnused.addEventListener('click', function() {
+    btnDeleteUnused.addEventListener('click', async function() {
         if (!confirm('Удалить всех неиспользуемых пользователей с устройства?')) return;
-        showToast('Удаление неиспользуемых пользователей', 'info');
+        try {
+            showToast('Удаление неиспользуемых пользователей', 'info');
+            const deleteResp = await fetch(API_BASE + '/enroll/deleteUnused', { method: 'DELETE' });
+            if (!deleteResp.ok) {
+                const err = await deleteResp.json().catch(() => ({}));
+                throw new Error(err.message || err.error || 'Ошибка удаления');
+            }
+            const data = await deleteResp.json();
+            const msg = data.message || 'Готово';
+            showToast(msg, 'success');
+        } catch (e) {
+            console.error('deleteUnused error:', e);
+            showToast('Ошибка: ' + e.message, 'error');
+        }
     });
 }
 

@@ -2,6 +2,10 @@
 
 обертка над апи biostar с поддержкой УРВ и занесением биометрии из базы
 
+**ВНИМАНИЕ**: аутентификация по ключу будет иметь device_id/2. это сделано для понимания кто ходит по ключу, а кто по пальцу.
+
+для более подробного ознакомления с API создана коллекция в [postman (ТЫК)](https://dark-satellite-5628797.postman.co/workspace/Waldo-Schaeffer's-Workspace~f295df62-e7d0-4dcb-841b-23a76d72f7cb/collection/49869063-bea39fab-13f0-40d2-b78a-9c459e1ed611?action=share&source=copy-link&creator=49869063)
+
 ## Зависимости
 
 - drogon
