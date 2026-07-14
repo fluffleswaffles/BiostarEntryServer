@@ -1459,7 +1459,7 @@ class UserCtrl : public HttpController<UserCtrl> {
                     printf("smartcard_data received in scanToDb, base64 len=%zu\n", smartcard_data_b64.length());
 
                     vector<unsigned char> rawData=base64_decode(smartcard_data_b64);
-                    pqxx::bytes smartcard_data(rawData.size());
+                    pqxx::bytes smartcard_data(rawData.size(), std::byte{});
                     memcpy(smartcard_data.data(), rawData.data(), rawData.size());
 
                     try{
@@ -1850,7 +1850,15 @@ int main(int argc, char* argv[]){
             printf("sdk initialized with result: %d\n", result);
             printf("trying to connect to device with address: %s, port: %d and id: %u\n", deviceAddress, devicePort, deviceId);
             int result = BS2_ConnectDeviceViaIP(context, deviceAddress, devicePort, &deviceId);
-            if(result == BS_SDK_SUCCESS){printf("success! the device ID while connected to the network is: %d\n", deviceId);}
+            if(result == BS_SDK_SUCCESS){
+                printf("success! the device ID while connected to the network is: %d\n", deviceId);
+                int infoResult=BS2_GetDeviceInfo(context,deviceId,&deviceInfo);
+                if(infoResult==BS_SDK_SUCCESS){
+                    printf("device info:\n");
+                    printf("ip: %d\nport:%d\nconnected ip:%d\nmax users:%d\nfingerSupported:%d\ncardSupported:%d\n",deviceInfo.ipv4Address,deviceInfo.port,deviceInfo.connectedIP,deviceInfo.maxNumOfUser,deviceInfo.fingerSupported,deviceInfo.cardSupported);
+                }
+                else{printf("failed to fetch device info after connect (error: 0x%x). fp/card enrollment WILL be broken until this succeeds\n", infoResult);}
+            }
             else{
                 while(true){
                     printf("failed to connect to device. (error code: 0x%x)\ncontinue searching for device automatically? y/n\n", result);
@@ -1878,8 +1886,9 @@ int main(int argc, char* argv[]){
                                     int infoResult=BS2_GetDeviceInfo(context,deviceId,&deviceInfo);
                                     if(infoResult==BS_SDK_SUCCESS){
                                         printf("device info:\n");
-                                        printf("ip: %d\nport:%d\nconnected ip:%d\nmax users:%d\n",deviceInfo.ipv4Address,deviceInfo.port,deviceInfo.connectedIP,deviceInfo.maxNumOfUser);
+                                        printf("ip: %d\nport:%d\nconnected ip:%d\nmax users:%d\nfingerSupported:%d\ncardSupported:%d\n",deviceInfo.ipv4Address,deviceInfo.port,deviceInfo.connectedIP,deviceInfo.maxNumOfUser,deviceInfo.fingerSupported,deviceInfo.cardSupported);
                                     }
+                                    else{printf("failed to fetch device info after connect (error: 0x%x). fp/card enrollment WILL be broken until this succeeds\n", infoResult);}
                                 }
                                 else{printf("couldn't connect to the device ID: %u\n please ensure that your IP matches the one in the device settings\n",deviceId);}
                             }
