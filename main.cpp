@@ -269,7 +269,7 @@ bool getUserFP(int userId,vector<UserFingerprint>& fingerprints){
     }
     pqxx::work txn(c);
     //ONLY use dense_rank from now on to prevent database corruption on the device
-    string query = "SELECT finger_id, fp_template DENSE_RANK() OVER (ORDER BY finger_id) - 1 AS device_slot FROM billing.dic.users_bio WHERE id_user="+to_string(userId)+" ORDER BY finger_id ";
+    string query = "SELECT finger_id, fp_template, DENSE_RANK() OVER (ORDER BY finger_id) - 1 AS device_slot FROM billing.dic.users_bio WHERE id_user="+to_string(userId)+" ORDER BY finger_id ";
     pqxx::result r=txn.exec(query);
     txn.commit();
     if(r.empty()){printf("empty result from db\n");return false;}
@@ -285,8 +285,9 @@ bool getUserFP(int userId,vector<UserFingerprint>& fingerprints){
         fingerGroups[fingerId].push_back(move(templateData));
         fingerSlots[fingerId]=deviceSlot;
     }
-    if(fingerGroups.size() > BS2_MAX_NUM_OF_FINGER_PER_USER){printf("user %d has %zu enrolled fingerprints, device supports only %d per user - refusing to upload\n",userId, fingerGroups.size(), BS2_MAX_NUM_OF_FINGER_PER_USER);return false;}
+    if(fingerGroups.size()>BS2_MAX_NUM_OF_FINGER_PER_USER){printf("user %d has %zu enrolled fingerprints, device supports only %d per user\n !!! keeping only the first !!!%d\n",userId, fingerGroups.size(), BS2_MAX_NUM_OF_FINGER_PER_USER, BS2_MAX_NUM_OF_FINGER_PER_USER);}
     for(auto& [fingerId, templates] : fingerGroups){
+        if(fingerprints.size()>=BS2_MAX_NUM_OF_FINGER_PER_USER){break;}
         UserFingerprint ufp(fingerSlots[fingerId], 0, templates);
         if(!ufp.valid){
             printf("user %d: finger_id=%d is corrupted in the database. skipping it\n", userId, fingerId);
@@ -327,7 +328,7 @@ bool getUsersToUpload(vector<User>& bioUsers, bool all) {
         return false;
     }
 
-    string query = R"(WITH users_with_bio AS (SELECT DISTINCT id_user FROM billing.dic.users_bio), users_with_cards AS (SELECT DISTINCT id_user FROM billing.dic.users_cards),all_users AS (SELECT id_user FROM users_with_bio UNION SELECT id_user FROM users_with_cards) SELECT au.id_user FROM all_users au INNER JOIN billing.dic.v_users u ON u.id = au.id_user AND u.active )";
+    string query = R"(WITH users_with_bio AS (SELECT DISTINCT id_user FROM billing.dic.users_bio), users_with_cards AS (SELECT DISTINCT id_user FROM billing.dic.users_cards), users_pending AS (SELECT DISTINCT id_user FROM billing.dic.users_bio_upd), all_users AS (SELECT id_user FROM users_with_bio UNION SELECT id_user FROM users_with_cards UNION SELECT id_user FROM users_pending) SELECT au.id_user FROM all_users au INNER JOIN billing.dic.v_users u ON u.id = au.id_user AND u.active )";
     if(!all){query += R"(INNER JOIN billing.dic.users_bio_upd bu ON bu.id_user = au.id_user WHERE bu.date_scan > COALESCE(bu.date_enroll, '1900-01-01'::date))";
     }
 
@@ -348,7 +349,7 @@ bool getUsersToUpload(vector<User>& bioUsers, bool all) {
         bool hasFps=getUserFP(idUser, fps);
         vector<UserCard> cards;
         bool hasCards=getUserCards(idUser, cards);
-        if(!hasFps && !hasCards){printf("user %d has no fingerprints or cards, skipping\n", idUser);continue;}
+        if(!hasFps && !hasCards){printf("user %d has no fingerprints or cards in db. pushing empty overwrite correction!!!\n", idUser);}
 
         User user;
         user.userId = idUser;
@@ -526,40 +527,10 @@ vector<UserUploadResult> UploadUsers(vector<User> bioUsers){
         }
         else{userBlob[0].fingerObjs=nullptr;}
 
-        printf("TRYING TO ENROLL NOW\n");
+        printf("TRYING TO ENROLL NOW (fingers=%d, cards=%d)\n", user.numFingers, user.numCards);
         int enrollResult=BS2_EnrolUser(context,deviceId,userBlob,1,1);
         printf("enroll result = %d\n",enrollResult);
-
-
-        bool cardsOk=true; //stays true when there's nothing to do
-        if(enrollResult==BS_SDK_SUCCESS && deviceInfo.cardSupported && !bioUser.userCards.empty()){
-            size_t cardCount=bioUser.userCards.size();
-
-            BS2UserBlob cardBlob;
-            memset(&cardBlob, 0, sizeof(BS2UserBlob));
-            cardBlob.user=user;
-            cardBlob.user.numCards=static_cast<unsigned char>(cardCount);
-            auto cardBlobObjsGuard=make_unique<BS2CSNCard[]>(cardCount);
-            cardBlob.cardObjs=cardBlobObjsGuard.get();
-
-            for(size_t c=0;c<cardCount;c++){
-                const UserCard& uc=bioUser.userCards[c];
-                BS2CSNCard& csn=cardBlob.cardObjs[c];
-                memset(&csn, 0, sizeof(BS2CSNCard));
-                csn.type=static_cast<uint8_t>(uc.type);
-                csn.size=static_cast<uint8_t>(BS2_CARD_DATA_SIZE); //must be the fixed value 32 (why?)
-                size_t copyLen=min(uc.data.size(),static_cast<size_t>(BS2_CARD_DATA_SIZE));
-                memcpy(csn.data, uc.data.data(), copyLen);
-            }
-
-            printf("trying to push %zu cards\n", cardCount);
-            int cardUpdateResult=BS2_PartialUpdateUser(context,deviceId,USER_MASK_CARD,&cardBlob,1);
-            printf("card partial update result: %d\n", cardUpdateResult);
-            cardsOk=(cardUpdateResult==BS_SDK_SUCCESS);
-
-        }
-
-        (enrollResult==BS_SDK_SUCCESS && cardsOk) ? uur.emplace_back(bioUser.userId,1) : uur.emplace_back(bioUser.userId,0);
+        uur.emplace_back(bioUser.userId, enrollResult==BS_SDK_SUCCESS?1:0);
     }
     return uur;
 }
